@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from notes_tools.validate import MAX_NOTEBOOK_BYTES as LIMIT
 from notes_tools.validate import Problem, check, load_meta, main
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -159,10 +158,26 @@ def test_quoted_number_for_a_string_passes(root, name, pattern, line, value):
     assert check(root) == ([], 1)
 
 
-@pytest.mark.parametrize("meta", ["slug: [unclosed\n", VALID + "level: graduate\n", "a: 1\n---\n"])
+INVALID_YAML = {
+    "syntax": "slug: [unclosed\n",
+    "duplicate-key": VALID + "level: graduate\n",
+    "two-documents": "a: 1\n---\n",
+    "anchor": edit(NEW, r"^title:.*$", "title: &title Job search"),
+    "bad-tag": edit(NEW, r"^pick:.*$", "pick: !!bool maybe"),
+    "too-deep": edit(NEW, r"^topics:.*$", "topics: " + "[" * 5000 + "]" * 5000),
+}
+
+
+@pytest.mark.parametrize("meta", INVALID_YAML.values(), ids=INVALID_YAML.keys())
 def test_invalid_yaml_fails(root, meta):
     add(root, meta=meta)
     assert rules(root) == {"yaml"}
+
+
+@pytest.mark.parametrize("size, rule", [(100_000, set()), (100_001, {"size"})])
+def test_meta_size(root, size, rule):
+    add(root, meta=NEW + "#" * (size - len(NEW.encode("utf-8")) - 1) + "\n")
+    assert rules(root) == rule
 
 
 # Schema, with dates checked as calendar dates
@@ -181,6 +196,13 @@ def test_impossible_date_fails(root, date):
         f"published: '{date}' is not a 'date'",
         f"updated: '{date}' is not a 'date'",
     ]
+
+
+@pytest.mark.parametrize("field, value", [("discussion", "42.0"), ("discussion", "1e1"),
+                                          ("ai_level", "1.0")])  # fmt: skip
+def test_whole_number_float_for_an_integer_fails(root, field, value):
+    add(root, meta=edit(VALID, rf"^{field}:.*$", f"{field}: {value}"))
+    assert rules(root) == {"schema"}
 
 
 def test_leap_day_passes(root):
@@ -250,7 +272,7 @@ def test_published_notebook_without_publication_fields_fails(root):
 # Size: at most 10 MB, that is 10,000,000 bytes
 
 
-@pytest.mark.parametrize("size, rule", [(LIMIT, set()), (LIMIT + 1, {"size"})])
+@pytest.mark.parametrize("size, rule", [(10_000_000, set()), (10_000_001, {"size"})])
 def test_notebook_size(root, size, rule):
     data = encode(notebook())
     add(root, nb=data + b" " * (size - len(data)))  # white space after JSON is valid
@@ -280,13 +302,24 @@ INVALID_NOTEBOOKS = {
     "cell-type": changed(lambda nb: nb["cells"][0].update(cell_type="script")),
     "no-cell-id": changed(lambda nb: nb["cells"][0].pop("id")),  # required from 4.5
     "duplicate-cell-id": changed(lambda nb: nb["cells"].append(dict(nb["cells"][0]))),
+    "extra-key": changed(lambda nb: nb.update(extra=1)),
+    "too-deep": b"[" * 100_000 + b"]" * 100_000,
+    "cell-type-number": changed(lambda nb: nb["cells"][0].update(cell_type=5)),  # breaks nbformat
 }
 
 
 @pytest.mark.parametrize("data", INVALID_NOTEBOOKS.values(), ids=INVALID_NOTEBOOKS.keys())
 def test_invalid_notebook_fails(root, data):
     add(root, nb=data)
-    assert rules(root) == {"format"}
+    problems, _ = check(root)
+    assert {problem.rule for problem in problems} == {"format"}
+    assert all(len(problem.message) <= 300 for problem in problems)
+
+
+def test_deeply_nested_cells_are_reported(root):
+    add(root, nb=EMPTY.replace(b"[]", b"[" * 800 + b"]" * 800) % b"")
+    problems, _ = check(root)
+    assert problems and all(problem.message.startswith("cells[0]: ") for problem in problems)
 
 
 def test_nbformat_4_4_without_cell_ids_passes(root):
@@ -353,6 +386,25 @@ def test_same_notebook_saved_differently_passes(root):
     add(root, "job-search", nb=encode(notebook()))
     add(root, "job-search-2", nb=encode(notebook(), indent=1))
     assert check(root) == ([], 2)
+
+
+# notebooks/ itself
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "dangling-link"])
+def test_notebooks_that_is_not_a_folder_fails(root, kind):
+    notebooks = root / "notebooks"
+    if kind == "file":
+        notebooks.write_text("x", encoding="utf-8")
+    elif kind == "link":  # to a folder holding a valid notebook folder
+        add(root)
+        notebooks.rename(root / "elsewhere")
+        notebooks.symlink_to(root / "elsewhere")
+    else:
+        notebooks.symlink_to(root / "nowhere")
+    problem = Problem("folder", "notebooks", "not a folder (a file or a link)")
+    assert check(root) == ([problem], 0)
+    assert main([str(root / "notebooks")]) == 1
 
 
 # The command

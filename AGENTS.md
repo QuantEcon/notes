@@ -27,8 +27,8 @@ notes-validate notebooks                  # or one folder: notes-validate notebo
 
 `notes-validate` prints one line per problem and exits non-zero if there is any. With
 `--published FILE`, the folders named in FILE, one slug per line, must also have
-`published`, `updated` and `discussion`; the workflow names every folder on main, or on
-the base branch of a pull request.
+`published`, `updated` and `discussion`; the workflow names every folder on `main`, for
+pull requests and pushes alike.
 
 ## Rules
 

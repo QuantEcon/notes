@@ -1,10 +1,11 @@
 """Check notebook folders: ``notes-validate notebooks`` or ``notes-validate notebooks/<slug>``.
 
 A folder notebooks/<slug>/ holds exactly meta.yml and notebook.ipynb, both regular files.
-meta.yml passes schema/meta.schema.json, its slug is the folder name, its topics are in
-topics.yml and its licence is an SPDX expression. notebook.ipynb is at most 10 MB and a
-valid nbformat 4 notebook. Across notebooks/, no two folders share a slug, ignoring case,
-or the SHA-256 of their notebook.ipynb.
+meta.yml is at most 100 kB of YAML without anchors or aliases. It passes the schema, with
+integers as ints, its slug is the folder name, its topics are in topics.yml and its licence
+is an SPDX expression. notebook.ipynb is at most 10 MB and a valid nbformat 4 notebook.
+Across notebooks/, no two folders share a slug, ignoring case, or the SHA-256 of their
+notebook.ipynb.
 
 Both files are read as data. A notebook is parsed as JSON and checked against the
 nbformat schema; its code is never executed, imported or evaluated.
@@ -26,6 +27,7 @@ from pathlib import Path
 import nbformat.v4
 import yaml
 from jsonschema import Draft202012Validator
+from jsonschema.validators import extend
 from nbformat.validator import iter_validate
 from packaging.licenses import InvalidLicenseExpression, canonicalize_license_expression
 
@@ -33,6 +35,7 @@ FILES = ("meta.yml", "notebook.ipynb")
 SCHEMA = Path("schema", "meta.schema.json")
 TOPICS = Path("topics.yml")
 MAX_NOTEBOOK_BYTES = 10_000_000  # 10 MB in SI units (design, section 4.3)
+MAX_META_BYTES = 100_000  # 100 kB; the design's example is under 2 kB
 PUBLICATION_FIELDS = ("published", "updated", "discussion")
 MAX_FORMAT_ERRORS = 10  # reported per notebook
 SCALARS = (bool, int, float)  # the types YAML 1.2 gives a bare value other than null
@@ -44,10 +47,16 @@ class MetaLoader(yaml.SafeLoader):
     PyYAML follows YAML 1.1, which reads 2027-02-01 as a date, on and yes as true and
     0123 as an octal number. Here only null, true, false and numbers are typed, as in
     YAML 1.2 readers; everything else, dates included, stays a string. A duplicate key
-    is an error, not a silent overwrite.
+    is an error, not a silent overwrite, and anchors and aliases are refused.
     """
 
     yaml_implicit_resolvers: dict = {}
+
+    def fetch_alias(self):
+        mark = self.get_mark()
+        raise yaml.scanner.ScannerError(None, None, "anchors and aliases are not allowed", mark)
+
+    fetch_anchor = fetch_alias
 
     def construct_yaml_int(self, node):
         value = self.construct_scalar(node)
@@ -132,6 +141,9 @@ def _load_meta_file(path, where):
     """Return (meta, problems); meta is None when the file cannot be loaded."""
     if not _regular(path):
         return None, []
+    if (size := path.stat().st_size) > MAX_META_BYTES:
+        message = f"{size:,} bytes; the limit is {MAX_META_BYTES:,} bytes"
+        return None, [Problem("size", where, message)]
     try:
         return load_meta(path.read_bytes().decode("utf-8")), []
     except UnicodeDecodeError as error:
@@ -141,8 +153,8 @@ def _load_meta_file(path, where):
         at = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
         text = ", ".join(part for part in (error.context, error.problem) if part)
         message = f"not valid YAML: {text}{at}"
-    except (yaml.YAMLError, ValueError, RecursionError) as error:
-        message = f"not valid YAML: {' '.join(str(error).split())}"
+    except Exception as error:  # such as !!bool maybe, or nesting too deep
+        message = f"not valid YAML: {type(error).__name__}: {' '.join(str(error).split())}"
     return None, [Problem("yaml", where, _short(message))]
 
 
@@ -209,8 +221,8 @@ def _check_format(data, where):
         return [problem(f"not UTF-8 text: {error.reason} at byte {error.start}")]
     except json.JSONDecodeError as error:
         return [problem(f"not valid JSON: {error.msg} (line {error.lineno}, column {error.colno})")]
-    except (ValueError, RecursionError) as error:
-        return [problem(f"not valid JSON: {error}")]
+    except Exception as error:  # such as NaN, a duplicate key or nesting too deep
+        return [problem(_short(f"not valid JSON: {error}"))]
     if not isinstance(nb, dict):
         return [problem("not a notebook: the top level is not a JSON object")]
     # The nbformat 4 schema requires nbformat: 4. A minor version newer than the schemas
@@ -218,11 +230,12 @@ def _check_format(data, where):
     minor, known = nb.get("nbformat_minor"), nbformat.v4.nbformat_minor
     if type(minor) is not int or not 0 <= minor <= known:
         return [problem(f"nbformat_minor: {minor!r}; the known versions are 4.0 to 4.{known}")]
-    errors = list(islice(iter_validate(nb, version=4, version_minor=minor), MAX_FORMAT_ERRORS + 1))
-    problems = [
-        problem(_field(getattr(error, "absolute_path", ()), getattr(error, "message", str(error))))
-        for error in errors[:MAX_FORMAT_ERRORS]
-    ]
+    try:
+        errors = iter_validate(nb, version=4, version_minor=minor)
+        errors = list(islice(errors, MAX_FORMAT_ERRORS + 1))
+        problems = [problem(_field(e.absolute_path, e.message)) for e in errors[:MAX_FORMAT_ERRORS]]
+    except Exception as error:  # nbformat fails on some input, such as cell_type: 5
+        return [problem(f"could not be checked against nbformat 4: {type(error).__name__}")]
     if len(errors) > MAX_FORMAT_ERRORS:
         problems.append(problem(f"more nbformat errors after the first {MAX_FORMAT_ERRORS}"))
     if not errors and minor >= 5:
@@ -273,10 +286,16 @@ def _check_across(seen, only):
     return problems
 
 
+# JSON Schema counts 42.0 as an integer. Here an integer is an int, so that 42.0 and 1e1,
+# which YAML 1.2 reads as floats, fail.
+_INTEGER = Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int)
+Validator = extend(Draft202012Validator, type_checker=_INTEGER)
+
+
 def load_rules(root):
     """The schema validator, with date formats checked, and the topic slugs."""
     schema = json.loads((root / SCHEMA).read_text(encoding="utf-8"))
-    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    validator = Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
     topics = load_meta((root / TOPICS).read_text(encoding="utf-8"))["topics"]
     return validator, {topic["slug"] for topic in topics}
 
@@ -289,6 +308,8 @@ def check(root, only=None, published=frozenset()):
     """
     rules = load_rules(root)
     notebooks = root / "notebooks"
+    if notebooks.is_symlink() or (notebooks.exists() and not notebooks.is_dir()):
+        return [Problem("folder", "notebooks", "not a folder (a file or a link)")], 0
     problems, seen, checked = [], [], 0
     for entry in sorted(notebooks.iterdir()) if notebooks.is_dir() else []:
         where = f"notebooks/{entry.name}"
