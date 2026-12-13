@@ -83,8 +83,8 @@ INVALID = [
     (("license",), "CC-BY-4.0 and MIT", "license"),
     (("license",), "CC-BY-4.0 AND", "license"),
     (("license",), "MIT AND AND", "license"),
-    (("license",), "(MIT OR Apache-2.0", "license"),
     (("license",), "not-stated AND MIT", "license"),
+    (("license",), "MIT\n", "license"),
     (("published",), "2027-2-1", "published"),
     (("published",), "01/02/2027", "published"),
     (("published",), "2027-13-01", "published"),
@@ -126,6 +126,15 @@ INVALID = [
     (("legacy", "url"), "https://notes.quantecon.org/submission/5c3f", "url"),
     (("licence",), "MIT", "licence"),
     (("email",), "a.author@example.org", "email"),
+    # A newline: Python's re lets $ match before a final one.
+    (("slug",), "mccall-search-model\n", "slug"),
+    (("source", "ref"), "3f2c9e10a4b5c6d7e8f90123456789abcdef0123\n", "ref"),
+    (("legacy", "id"), "5c3f8a2e9b1d4c6f7a0e3b21\n", "id"),
+    (("published",), "2027-02-01\n", "published"),
+    (("topics",), ["labour\n"], "topics"),
+    (("source", "path"), "search/\nmccall.ipynb", "path"),
+    (("authors", 0, "github"), "aauthor\n", "github"),
+    (("ai_used_for",), "editing\n", "ai_used_for"),
 ]
 
 
@@ -167,12 +176,38 @@ def test_invalid_field_is_rejected(validator, example, case):
         "CC-BY-4.0",
         "(MIT OR Apache-2.0) AND CC-BY-4.0",
         "GPL-2.0-or-later WITH Classpath-exception-2.0",
+        "GPL-2.0+",
         "LicenseRef-author-terms",
+        "((MIT OR Apache-2.0) AND CC-BY-4.0)",
+        "MIT OR (Apache-2.0 AND (BSD-2-Clause OR BSD-3-Clause))",
+        "DocumentRef-x:LicenseRef-y",
     ],
 )
 def test_spdx_expression_is_accepted(validator, example, expression):
     example["license"] = expression
     assert_valid(validator, example)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "NONE",
+        "NOASSERTION",
+        "none",
+        "MIT OR NONE",
+        "Not-stated",
+        "NOT-STATED",
+        "not-stated+",
+        "LicenseRef-not-stated",
+    ],
+)
+@pytest.mark.parametrize("has_legacy", [False, True], ids=["new", "legacy"])
+def test_licence_stand_in_is_rejected(validator, example, value, has_legacy):
+    """Only the exact value not-stated, with a legacy id, stands for no licence."""
+    if not has_legacy:
+        del example["legacy"]
+    example["license"] = value
+    assert_rejected(validator, example, "license")
 
 
 def test_not_stated_is_rejected_without_a_legacy_id(validator, example):
@@ -228,7 +263,13 @@ def test_ai_used_for_takes_several_uses(validator, example):
     assert_valid(validator, example)
 
 
-def test_ai_fields_match_the_community_library(schema):
+def test_ai_fields_unchanged_from_community_library_copy(schema):
+    """Guards against local edits only.
+
+    It compares the schema with a copy of the Community Library's definitions taken
+    at commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f, kept in this file. It cannot
+    notice a later change in the library itself.
+    """
     ai_level = schema["properties"]["ai_level"]
     assert (ai_level["type"], ai_level["minimum"], ai_level["maximum"]) == ("integer", 0, 3)
     assert [category["word"] for category in ai_level["x-categories"]] == [

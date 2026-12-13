@@ -1,19 +1,18 @@
 # Working in notes
 
-Instructions for people and coding agents. This repository is QuantEcon Notes: the
-published notebooks, their metadata and, later, the site build and its workflows. The
-design is `docs/design.md` in
+Instructions for people and coding agents. This repository holds the notebooks of
+QuantEcon Notes and their metadata. The design is `docs/design.md` in
 [QuantEcon/project-notes](https://github.com/QuantEcon/project-notes); read it before
 changing the schema or the layout.
 
 ## Layout
 
 - `notebooks/<slug>/`: one folder per notebook, holding `meta.yml` and
-  `notebook.ipynb`. None yet.
+  `notebook.ipynb`.
 - `schema/meta.schema.json`: the JSON schema (draft 2020-12) that every `meta.yml`
   passes. Its descriptions explain each field.
 - `topics.yml`: the fixed topic list. A notebook's `topics` are slugs from it.
-- `tests/`: tests of the schema and the topic list.
+- `tests/`: the pytest tests.
 
 ## Tests
 
