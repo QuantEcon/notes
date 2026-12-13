@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from notes_tools import validate
 from notes_tools.validate import Problem, check, load_meta, main
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,8 +27,8 @@ MISSING = object()  # a file the folder does not have
 
 
 def edit(text, pattern, replacement):
-    """Replace the one line of text that matches pattern."""
-    text, count = re.subn(pattern, replacement, text, flags=re.M)
+    """Replace the one line of text that matches pattern with the literal replacement."""
+    text, count = re.subn(pattern, lambda _: replacement, text, flags=re.M)
     assert count == 1, pattern
     return text
 
@@ -164,7 +165,9 @@ INVALID_YAML = {
     "two-documents": "a: 1\n---\n",
     "anchor": edit(NEW, r"^title:.*$", "title: &title Job search"),
     "bad-tag": edit(NEW, r"^pick:.*$", "pick: !!bool maybe"),
-    "too-deep": edit(NEW, r"^topics:.*$", "topics: " + "[" * 5000 + "]" * 5000),
+    "too-deep": edit(NEW, r"^topics:.*$", "topics: " + "[" * 5000 + "]" * 5000),  # PyYAML fails
+    "deep": edit(NEW, r"^topics:.*$", "topics: [{0}, {0}]".format("[" * 400 + "]" * 400)),
+    "lone-surrogate": edit(NEW, r"^title:.*$", 'title: "Job search \\uD800"'),
 }
 
 
@@ -203,6 +206,18 @@ def test_impossible_date_fails(root, date):
 def test_whole_number_float_for_an_integer_fails(root, field, value):
     add(root, meta=edit(VALID, rf"^{field}:.*$", f"{field}: {value}"))
     assert rules(root) == {"schema"}
+
+
+def test_deep_meta_is_caught_by_the_schema_check_too(root, monkeypatch):
+    monkeypatch.setattr(validate, "MAX_META_DEPTH", None)
+    add(root, meta=INVALID_YAML["deep"])
+    add(root, "job-search", meta="slug: [unclosed\n")  # still checked
+    assert rules(root) == {"schema", "yaml"}
+
+
+def test_updated_before_published_fails(root):
+    add(root, meta=edit(VALID, r"^updated:.*$", "updated: 2026-01-01"))
+    assert rules(root) == {"dates"}
 
 
 def test_leap_day_passes(root):
@@ -305,6 +320,8 @@ INVALID_NOTEBOOKS = {
     "extra-key": changed(lambda nb: nb.update(extra=1)),
     "too-deep": b"[" * 100_000 + b"]" * 100_000,
     "cell-type-number": changed(lambda nb: nb["cells"][0].update(cell_type=5)),  # breaks nbformat
+    "lone-surrogate": changed(lambda nb: nb["cells"][0].update(source="\udc00")),
+    "lone-surrogate-key": changed(lambda nb: nb["metadata"].update({"\udc00": 1})),
 }
 
 
@@ -438,10 +455,11 @@ def test_command_checks_one_folder(root, capsys):
     assert capsys.readouterr().out == "1 notebook folder(s) checked: no problems.\n"
 
 
-def test_command_reads_published_slugs(root, capsys, tmp_path):
+@pytest.mark.parametrize("listing", [f"notebooks/{SLUG}\0notebooks/other\0", f"{SLUG}\n"])
+def test_command_reads_published_folders(root, capsys, tmp_path, listing):
     add(root)
-    (tmp_path / "published.txt").write_text(f"{SLUG}\n", encoding="utf-8")
-    assert main([str(root / "notebooks"), "--published", str(tmp_path / "published.txt")]) == 1
+    (tmp_path / "published").write_bytes(listing.encode("utf-8"))
+    assert main([str(root / "notebooks"), "--published", str(tmp_path / "published")]) == 1
     assert "meta.yml: discussion: missing" in capsys.readouterr().out
 
 

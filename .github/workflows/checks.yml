@@ -29,11 +29,17 @@ jobs:
       - name: Test
         run: python -m pytest
       - name: List published notebooks
-        # Every folder on main is published. The repository is public, so the fetch needs
-        # no credentials.
+        # Every folder on main is published: for a push, those of the commit pushed; for a
+        # pull request, those on main now. The repository is public, so the fetch needs no
+        # credentials.
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          git fetch --no-tags --depth=1 origin main
-          git ls-tree -d --name-only FETCH_HEAD notebooks/ | sed 's|^notebooks/||' \
-            > "$RUNNER_TEMP/published.txt"
+          ref=HEAD
+          if [ "$EVENT" = pull_request ]; then
+            git fetch --no-tags --depth=1 origin main
+            ref=FETCH_HEAD
+          fi
+          git ls-tree -z -d --name-only "$ref" notebooks/ > "$RUNNER_TEMP/published"
       - name: Check notebooks
-        run: notes-validate notebooks --published "$RUNNER_TEMP/published.txt"
+        run: notes-validate notebooks --published "$RUNNER_TEMP/published"

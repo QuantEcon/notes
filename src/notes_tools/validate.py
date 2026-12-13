@@ -1,11 +1,12 @@
 """Check notebook folders: ``notes-validate notebooks`` or ``notes-validate notebooks/<slug>``.
 
 A folder notebooks/<slug>/ holds exactly meta.yml and notebook.ipynb, both regular files.
-meta.yml is at most 100 kB of YAML without anchors or aliases. It passes the schema, with
-integers as ints, its slug is the folder name, its topics are in topics.yml and its licence
-is an SPDX expression. notebook.ipynb is at most 10 MB and a valid nbformat 4 notebook.
-Across notebooks/, no two folders share a slug, ignoring case, or the SHA-256 of their
-notebook.ipynb.
+meta.yml is at most 100 kB of YAML, without anchors, aliases or nesting deeper than 5. It
+passes the schema, with integers as ints, updated is not before published, its slug is the
+folder name, its topics are in topics.yml and its licence is an SPDX expression.
+notebook.ipynb is at most 10 MB and a valid nbformat 4 notebook. Neither file holds a lone
+surrogate. Across notebooks/, no two folders share a slug, ignoring case, or the SHA-256
+of their notebook.ipynb.
 
 Both files are read as data. A notebook is parsed as JSON and checked against the
 nbformat schema; its code is never executed, imported or evaluated.
@@ -36,9 +37,11 @@ SCHEMA = Path("schema", "meta.schema.json")
 TOPICS = Path("topics.yml")
 MAX_NOTEBOOK_BYTES = 10_000_000  # 10 MB in SI units (design, section 4.3)
 MAX_META_BYTES = 100_000  # 100 kB; the design's example is under 2 kB
+MAX_META_DEPTH = 5  # nested mappings and lists; the schema needs 3
 PUBLICATION_FIELDS = ("published", "updated", "discussion")
 MAX_FORMAT_ERRORS = 10  # reported per notebook
 SCALARS = (bool, int, float)  # the types YAML 1.2 gives a bare value other than null
+DATE = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class MetaLoader(yaml.SafeLoader):
@@ -137,6 +140,22 @@ def _check_contents(folder, where):
     return problems
 
 
+def _check_data(value, max_depth=None):
+    """Describe what is wrong with loaded data, if anything: nesting deeper than max_depth,
+    or a lone surrogate (U+D800 to U+DFFF), which an escape can write but UTF-8 cannot."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if max_depth and depth > max_depth:
+                return f"nested more than {max_depth} levels deep"
+            items = [*item.keys(), *item.values()] if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in items)
+        elif isinstance(item, str) and (lone := re.search("[\ud800-\udfff]", item)):
+            return f"a string holds U+{ord(lone.group()):04X}, a lone surrogate, not text"
+    return None
+
+
 def _load_meta_file(path, where):
     """Return (meta, problems); meta is None when the file cannot be loaded."""
     if not _regular(path):
@@ -145,7 +164,7 @@ def _load_meta_file(path, where):
         message = f"{size:,} bytes; the limit is {MAX_META_BYTES:,} bytes"
         return None, [Problem("size", where, message)]
     try:
-        return load_meta(path.read_bytes().decode("utf-8")), []
+        meta = load_meta(path.read_bytes().decode("utf-8"))
     except UnicodeDecodeError as error:
         message = f"not UTF-8 text: {error.reason} at byte {error.start}"
     except yaml.MarkedYAMLError as error:
@@ -155,6 +174,9 @@ def _load_meta_file(path, where):
         message = f"not valid YAML: {text}{at}"
     except Exception as error:  # such as !!bool maybe, or nesting too deep
         message = f"not valid YAML: {type(error).__name__}: {' '.join(str(error).split())}"
+    else:
+        if (message := _check_data(meta, MAX_META_DEPTH)) is None:
+            return meta, []
     return None, [Problem("yaml", where, _short(message))]
 
 
@@ -171,11 +193,14 @@ def _check_meta(meta, name, where, rules, published):
     validator, topics = rules
     # Each not: {pattern: ...} in the schema guards a string. A value of another type
     # matches no pattern, so fails the not, and its type error already reports it.
-    problems = [
-        Problem("schema", where, _schema_message(error))
-        for error in validator.iter_errors(meta)
-        if error.validator != "not" or isinstance(error.instance, str)
-    ]
+    try:
+        problems = [
+            Problem("schema", where, _schema_message(error))
+            for error in validator.iter_errors(meta)
+            if error.validator != "not" or isinstance(error.instance, str)
+        ]
+    except RecursionError:  # a backstop: the loader refuses deep nesting
+        return [Problem("schema", where, "could not be checked: nested too deep")]
     if not isinstance(meta, dict):
         return problems
     slug = meta.get("slug")
@@ -192,6 +217,11 @@ def _check_meta(meta, name, where, rules, published):
         except InvalidLicenseExpression as error:
             message = f"license: {error}; identifiers come from the SPDX list, or LicenseRef-…"
             problems.append(Problem("license", where, _short(message)))
+    first, last = meta.get("published"), meta.get("updated")
+    dates = [value for value in (first, last) if isinstance(value, str) and DATE.fullmatch(value)]
+    if len(dates) == 2 and last < first:
+        message = f"updated: {last!r} is earlier than published, {first!r}"
+        problems.append(Problem("dates", where, message))
     for field in PUBLICATION_FIELDS if name in published else ():
         if field not in meta:
             message = f"{field}: missing; a published notebook has {', '.join(PUBLICATION_FIELDS)}"
@@ -225,6 +255,8 @@ def _check_format(data, where):
         return [problem(_short(f"not valid JSON: {error}"))]
     if not isinstance(nb, dict):
         return [problem("not a notebook: the top level is not a JSON object")]
+    if message := _check_data(nb):
+        return [problem(message)]
     # The nbformat 4 schema requires nbformat: 4. A minor version newer than the schemas
     # nbformat knows would be checked against a relaxed schema, so it is refused.
     minor, known = nb.get("nbformat_minor"), nbformat.v4.nbformat_minor
@@ -337,8 +369,9 @@ def main(argv=None):
         description="Check notebook folders. Exit status: 0 no problems, 1 problems, 2 misuse.",
     )
     parser.add_argument("path", help="notebooks, to check every folder, or notebooks/<slug>")
-    parser.add_argument("--published", metavar="FILE", help="a file of published slugs, one per "
-                        "line, whose folders must have published, updated and discussion")
+    parser.add_argument("--published", metavar="FILE", help="a file of published folders, "
+                        "such as notebooks/<slug>, one per line or as git ls-tree -z lists them; "
+                        "they must have published, updated and discussion")
     args = parser.parse_args(argv)
 
     path = Path(os.path.abspath(args.path))
@@ -353,10 +386,11 @@ def main(argv=None):
     published = frozenset()
     if args.published:
         try:
-            text = Path(args.published).read_text(encoding="utf-8")
+            text = os.fsdecode(Path(args.published).read_bytes())  # names as iterdir gives them
         except OSError as error:
             parser.error(f"--published: {error}")
-        published = frozenset(line.strip() for line in text.splitlines() if line.strip())
+        entries = text.split("\0") if "\0" in text else [line.strip() for line in text.splitlines()]
+        published = frozenset(entry.removeprefix("notebooks/") for entry in entries if entry)
 
     problems, checked = check(root, only, published)
     for problem in problems:
