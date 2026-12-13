@@ -43,3 +43,12 @@ jobs:
           git ls-tree -z -d --name-only "$ref" notebooks/ > "$RUNNER_TEMP/published"
       - name: Check notebooks
         run: notes-validate notebooks --published "$RUNNER_TEMP/published"
+      - name: Check that no notebook needs sanitising
+        # The ingestion sanitiser (design, section 7): it fails if it would change or reject
+        # a notebook.
+        run: |
+          if [ -d notebooks ]; then
+            notes-sanitise notebooks
+          else
+            echo "No notebooks/: nothing to check."
+          fi

@@ -301,6 +301,13 @@ def _check_format(data, where):
     return [problem(message.format(cell_id)) for cell_id, n in sorted(ids.items()) if n > 1]
 
 
+def load_notebook(data, where):
+    """Parse and check the bytes of a notebook as notes-validate does: return (notebook,
+    problems), where notebook is None if there is a problem."""
+    problems = _check_format(data, where)
+    return (None if problems else json.loads(data)), problems
+
+
 def _check_notebook(path, where):
     if not _regular(path):
         return []
