@@ -12,7 +12,8 @@ changing the schema or the layout.
 - `schema/meta.schema.json`: the JSON schema (draft 2020-12) that every `meta.yml`
   passes. Its descriptions explain each field.
 - `topics.yml`: the fixed topic list. A notebook's `topics` are slugs from it.
-- `src/notes_tools/`: the checks; `validate.py` is the `notes-validate` command.
+- `src/notes_tools/`: the checks; `validate.py` is the `notes-validate` command. Code
+  that reads `meta.yml` uses `notes_tools.validate.load_meta`, not `yaml.safe_load`.
 - `tests/`: the pytest tests.
 - `.github/workflows/checks.yml`: runs the tests and `notes-validate` on every pull
   request and on main, with no secrets.

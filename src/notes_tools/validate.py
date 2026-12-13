@@ -1,12 +1,13 @@
 """Check notebook folders: ``notes-validate notebooks`` or ``notes-validate notebooks/<slug>``.
 
 A folder notebooks/<slug>/ holds exactly meta.yml and notebook.ipynb, both regular files.
-meta.yml is at most 100 kB of YAML, without anchors, aliases or nesting deeper than 5. It
-passes the schema, with integers as ints, updated is not before published, its slug is the
+meta.yml is at most 100 kB of YAML, without anchors, aliases, nesting deeper than 5, more
+than 100 items in a list or mapping, or bare values that YAML 1.1 and 1.2 read differently.
+It passes the schema, with integers as ints, updated is not before published, its slug is the
 folder name, its topics are in topics.yml and its licence is an SPDX expression.
 notebook.ipynb is at most 10 MB and a valid nbformat 4 notebook. Neither file holds a lone
 surrogate. Across notebooks/, no two folders share a slug, ignoring case, or the SHA-256
-of their notebook.ipynb.
+of their notebook.ipynb. The command prints at most 10 problems for each file.
 
 Both files are read as data. A notebook is parsed as JSON and checked against the
 nbformat schema; its code is never executed, imported or evaluated.
@@ -17,19 +18,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 
 import nbformat.v4
 import yaml
 from jsonschema import Draft202012Validator
 from jsonschema.validators import extend
-from nbformat.validator import iter_validate
+from nbformat.validator import ValidationError, get_validator
 from packaging.licenses import InvalidLicenseExpression, canonicalize_license_expression
 
 FILES = ("meta.yml", "notebook.ipynb")
@@ -38,10 +39,14 @@ TOPICS = Path("topics.yml")
 MAX_NOTEBOOK_BYTES = 10_000_000  # 10 MB in SI units (design, section 4.3)
 MAX_META_BYTES = 100_000  # 100 kB; the design's example is under 2 kB
 MAX_META_DEPTH = 5  # nested mappings and lists; the schema needs 3
+MAX_META_ITEMS = 100  # in a list or mapping, so that uniqueItems stays quick
 PUBLICATION_FIELDS = ("published", "updated", "discussion")
-MAX_FORMAT_ERRORS = 10  # reported per notebook
+MAX_PROBLEMS = 10  # printed for each file
 SCALARS = (bool, int, float)  # the types YAML 1.2 gives a bare value other than null
 DATE = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# What comparing tags misses: 0123, octal in YAML 1.1, and y, n, yes, no, on and off in any
+# case, some of which YAML 1.1 lists as booleans and PyYAML does not.
+AMBIGUOUS = re.compile("[-+]?0[0-9]+|(?i:y|n|yes|no|on|off)")
 
 
 class MetaLoader(yaml.SafeLoader):
@@ -49,8 +54,9 @@ class MetaLoader(yaml.SafeLoader):
 
     PyYAML follows YAML 1.1, which reads 2027-02-01 as a date, on and yes as true and
     0123 as an octal number. Here only null, true, false and numbers are typed, as in
-    YAML 1.2 readers; everything else, dates included, stays a string. A duplicate key
-    is an error, not a silent overwrite, and anchors and aliases are refused.
+    YAML 1.2 readers; everything else, dates included, stays a string. A bare value that
+    a YAML 1.1 reader would read otherwise, other than a date, is an error, as is a
+    duplicate key. Anchors and aliases are refused.
     """
 
     yaml_implicit_resolvers: dict = {}
@@ -60,6 +66,19 @@ class MetaLoader(yaml.SafeLoader):
         raise yaml.scanner.ScannerError(None, None, "anchors and aliases are not allowed", mark)
 
     fetch_anchor = fetch_alias
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if kind is yaml.ScalarNode and implicit[0]:  # a bare value
+            yaml11 = yaml.resolver.Resolver.yaml_implicit_resolvers.get(value[:1], [])
+            old = next((t for t, regexp in yaml11 if regexp.match(value)), "tag:yaml.org,2002:str")
+            if AMBIGUOUS.fullmatch(value) or old not in (tag, "tag:yaml.org,2002:timestamp"):
+                return "!ambiguous"
+        return tag
+
+    def construct_ambiguous(self, node):
+        message = f"YAML 1.1 and 1.2 read {node.value!r} differently: put it in quotes"
+        raise yaml.constructor.ConstructorError(None, None, message, node.start_mark)
 
     def construct_yaml_int(self, node):
         value = self.construct_scalar(node)
@@ -82,6 +101,7 @@ class MetaLoader(yaml.SafeLoader):
 
 
 MetaLoader.add_constructor("tag:yaml.org,2002:int", MetaLoader.construct_yaml_int)
+MetaLoader.add_constructor("!ambiguous", MetaLoader.construct_ambiguous)
 # The YAML 1.2 core schema (YAML 1.2.2, section 10.3.2). int comes before float, as there.
 for _tag, _pattern, _first in [
     ("null", r"~|null|Null|NULL|", ["~", "n", "N", ""]),
@@ -107,8 +127,9 @@ class Problem:
 
     def __str__(self):
         # Escape control characters, so that a value cannot start a line of its own.
-        text = f"{self.path}: {self.message}"
-        return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+        path, message = ("".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+                         for text in (self.path, self.message))
+        return f"{path}: {_short(message)}"
 
 
 def _regular(path):
@@ -122,7 +143,7 @@ def _short(text, limit=300):
 def _field(path, message):
     """Prefix message with the field at path, such as authors[0].github."""
     field = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in path)
-    return _short(f"{field.lstrip('.')}: {message}" if field else message)
+    return f"{field.lstrip('.')}: {message}" if field else message
 
 
 def _check_contents(folder, where):
@@ -149,6 +170,8 @@ def _check_data(value, max_depth=None):
         if isinstance(item, (dict, list)):
             if max_depth and depth > max_depth:
                 return f"nested more than {max_depth} levels deep"
+            if max_depth and len(item) > MAX_META_ITEMS:
+                return f"a list or mapping holds more than {MAX_META_ITEMS} items"
             items = [*item.keys(), *item.values()] if isinstance(item, dict) else item
             stack.extend((child, depth + 1) for child in items)
         elif isinstance(item, str) and (lone := re.search("[\ud800-\udfff]", item)):
@@ -177,7 +200,7 @@ def _load_meta_file(path, where):
     else:
         if (message := _check_data(meta, MAX_META_DEPTH)) is None:
             return meta, []
-    return None, [Problem("yaml", where, _short(message))]
+    return None, [Problem("yaml", where, message)]
 
 
 def _schema_message(error):
@@ -216,7 +239,7 @@ def _check_meta(meta, name, where, rules, published):
             canonicalize_license_expression(licence)
         except InvalidLicenseExpression as error:
             message = f"license: {error}; identifiers come from the SPDX list, or LicenseRef-…"
-            problems.append(Problem("license", where, _short(message)))
+            problems.append(Problem("license", where, message))
     first, last = meta.get("published"), meta.get("updated")
     dates = [value for value in (first, last) if isinstance(value, str) and DATE.fullmatch(value)]
     if len(dates) == 2 and last < first:
@@ -236,8 +259,10 @@ def _no_duplicate_keys(pairs):
     return dict(pairs)
 
 
-def _no_constant(name):
-    raise ValueError(f"{name} is not a JSON value")
+def _finite(text):  # a JSON number, or NaN or Infinity, which JSON does not have
+    if math.isfinite(number := float(text)):
+        return number
+    raise ValueError(f"{text} is not a finite number")
 
 
 def _check_format(data, where):
@@ -246,13 +271,14 @@ def _check_format(data, where):
 
     try:
         text = data.decode("utf-8")
-        nb = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+        nb = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_finite,
+                        parse_float=_finite)
     except UnicodeDecodeError as error:
         return [problem(f"not UTF-8 text: {error.reason} at byte {error.start}")]
     except json.JSONDecodeError as error:
         return [problem(f"not valid JSON: {error.msg} (line {error.lineno}, column {error.colno})")]
-    except Exception as error:  # such as NaN, a duplicate key or nesting too deep
-        return [problem(_short(f"not valid JSON: {error}"))]
+    except Exception as error:  # such as NaN, 1e400, a duplicate key or nesting too deep
+        return [problem(f"not valid JSON: {error}")]
     if not isinstance(nb, dict):
         return [problem("not a notebook: the top level is not a JSON object")]
     if message := _check_data(nb):
@@ -262,19 +288,17 @@ def _check_format(data, where):
     minor, known = nb.get("nbformat_minor"), nbformat.v4.nbformat_minor
     if type(minor) is not int or not 0 <= minor <= known:
         return [problem(f"nbformat_minor: {minor!r}; the known versions are 4.0 to 4.{known}")]
+    # fastjsonschema stops at the first error, in time that grows with the size of the
+    # notebook; jsonschema can take minutes and gigabytes on a 10 MB notebook.
     try:
-        errors = iter_validate(nb, version=4, version_minor=minor)
-        errors = list(islice(errors, MAX_FORMAT_ERRORS + 1))
-        problems = [problem(_field(e.absolute_path, e.message)) for e in errors[:MAX_FORMAT_ERRORS]]
-    except Exception as error:  # nbformat fails on some input, such as cell_type: 5
+        get_validator(version=4, version_minor=minor, name="fastjsonschema").validate(nb)
+    except ValidationError as error:
+        return [problem(f"not a valid nbformat 4.{minor} notebook: {error.message}")]
+    except Exception as error:  # a backstop, such as RecursionError on tags nested deep
         return [problem(f"could not be checked against nbformat 4: {type(error).__name__}")]
-    if len(errors) > MAX_FORMAT_ERRORS:
-        problems.append(problem(f"more nbformat errors after the first {MAX_FORMAT_ERRORS}"))
-    if not errors and minor >= 5:
-        ids = Counter(cell["id"] for cell in nb["cells"])
-        for cell_id in sorted(cell_id for cell_id, count in ids.items() if count > 1):
-            problems.append(problem(f"cells: the cell id {cell_id!r} is used more than once"))
-    return problems
+    ids = Counter(cell["id"] for cell in nb["cells"]) if minor >= 5 else Counter()
+    message = "cells: the cell id {!r} is used more than once"
+    return [problem(message.format(cell_id)) for cell_id, n in sorted(ids.items()) if n > 1]
 
 
 def _check_notebook(path, where):
@@ -363,6 +387,19 @@ def check(root, only=None, published=frozenset()):
     return problems + _check_across(seen, only), checked
 
 
+def _cap(problems):
+    """Keep MAX_PROBLEMS problems for each file, then say how many more it has."""
+    total, shown, kept = Counter(problem.path for problem in problems), Counter(), []
+    for problem in problems:
+        shown[problem.path] += 1
+        if (count := shown[problem.path]) <= MAX_PROBLEMS:
+            kept.append(problem)
+        elif count == MAX_PROBLEMS + 1:
+            more = total[problem.path] - MAX_PROBLEMS
+            kept.append(Problem(problem.rule, problem.path, f"and {more} more problem(s)"))
+    return kept
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="notes-validate",
@@ -393,7 +430,7 @@ def main(argv=None):
         published = frozenset(entry.removeprefix("notebooks/") for entry in entries if entry)
 
     problems, checked = check(root, only, published)
-    for problem in problems:
+    for problem in _cap(problems):
         print(problem)
     if problems:
         print(f"{len(problems)} problem(s) found.")

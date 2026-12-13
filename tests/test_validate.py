@@ -9,9 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from notes_tools import validate
 from notes_tools.validate import Problem, check, load_meta, main
@@ -118,21 +120,25 @@ def test_file_beside_folders_fails(root):
     assert rules(root) == {"folder"}
 
 
-# Loading meta.yml: plain scalars are typed by the YAML 1.2 core schema
+# Loading meta.yml: plain scalars are typed by the YAML 1.2 core schema, as YAML 1.1 types them
 
 
 def test_loader_types_only_null_booleans_and_numbers():
-    text = "a: 2027-02-01\nb: on\nc: yes\nd: 0123\ne: 1_000\nf: 1:30\n"
-    text += "g: true\nh: 42\ni: 0x1F\nj: 1.5\nk: ~\n"
-    assert load_meta(text) == {
-        **{"a": "2027-02-01", "b": "on", "c": "yes", "d": 123, "e": "1_000", "f": "1:30"},
-        **{"g": True, "h": 42, "i": 31, "j": 1.5, "k": None},
-    }
+    text = "a: 2027-02-01\ng: true\nh: 42\ni: 0x1F\nj: 1.5\nk: ~\nl: '0123'\n"
+    expected = {"a": "2027-02-01", "g": True, "h": 42, "i": 31, "j": 1.5, "k": None, "l": "0123"}
+    assert load_meta(text) == expected
 
 
-def test_github_on_stays_a_string(root):
-    add(root, meta=edit(VALID, r"^    github:.*$", "    github: on"))
-    assert check(root) == ([], 1)
+@pytest.mark.parametrize("value", ["on", "No", "y", "0123", "08", "1_000", "1:30", "1e3", "0o17"])
+def test_bare_value_that_yaml_1_1_reads_otherwise_fails(value):
+    with pytest.raises(yaml.MarkedYAMLError, match="put it in quotes"):
+        load_meta(f"a: [{value}]\n")
+
+
+@pytest.mark.parametrize("value, rule", [("on", {"yaml"}), ('"on"', set())])
+def test_github_on_must_be_quoted(root, value, rule):
+    add(root, meta=edit(VALID, r"^    github:.*$", f"    github: {value}"))
+    assert rules(root) == rule
 
 
 DIGITS_ID = "123456789012345678901234"
@@ -168,6 +174,7 @@ INVALID_YAML = {
     "too-deep": edit(NEW, r"^topics:.*$", "topics: " + "[" * 5000 + "]" * 5000),  # PyYAML fails
     "deep": edit(NEW, r"^topics:.*$", "topics: [{0}, {0}]".format("[" * 400 + "]" * 400)),
     "lone-surrogate": edit(NEW, r"^title:.*$", 'title: "Job search \\uD800"'),
+    "long-list": edit(NEW, r"^topics:.*$", f"topics: [{', '.join(['labour'] * 101)}]"),
 }
 
 
@@ -201,8 +208,7 @@ def test_impossible_date_fails(root, date):
     ]
 
 
-@pytest.mark.parametrize("field, value", [("discussion", "42.0"), ("discussion", "1e1"),
-                                          ("ai_level", "1.0")])  # fmt: skip
+@pytest.mark.parametrize("field, value", [("discussion", "42.0"), ("ai_level", "1.0")])
 def test_whole_number_float_for_an_integer_fails(root, field, value):
     add(root, meta=edit(VALID, rf"^{field}:.*$", f"{field}: {value}"))
     assert rules(root) == {"schema"}
@@ -303,7 +309,12 @@ def changed(change):
     return encode(nb)
 
 
+def deep(depth):
+    return json.loads("[" * depth + "]" * depth)
+
+
 # Each is valid but for the one thing named.
+TAGS = [f"tag-{number}" for number in range(8_000)]
 EMPTY = b'{"cells": [], "metadata": {%s}, "nbformat": 4, "nbformat_minor": 4}'
 INVALID_NOTEBOOKS = {
     "text": b"print('hello')",
@@ -319,24 +330,25 @@ INVALID_NOTEBOOKS = {
     "duplicate-cell-id": changed(lambda nb: nb["cells"].append(dict(nb["cells"][0]))),
     "extra-key": changed(lambda nb: nb.update(extra=1)),
     "too-deep": b"[" * 100_000 + b"]" * 100_000,
-    "cell-type-number": changed(lambda nb: nb["cells"][0].update(cell_type=5)),  # breaks nbformat
+    "cell-type-number": changed(lambda nb: nb["cells"][0].update(cell_type=5)),
     "lone-surrogate": changed(lambda nb: nb["cells"][0].update(source="\udc00")),
     "lone-surrogate-key": changed(lambda nb: nb["metadata"].update({"\udc00": 1})),
+    "infinity": EMPTY % b'"x": 1e400',
+    "cell-id-newline": changed(lambda nb: nb["cells"][0].update(id="a\n")),
+    "deep-cells": EMPTY.replace(b"[]", b"[" * 800 + b"]" * 800) % b"",
+    "deep-tags": changed(lambda nb: nb["cells"][0]["metadata"].update(tags=[deep(500)])),
+    "many-outputs": changed(lambda nb: nb["cells"][0].update(outputs=[{}] * 20_000)),
+    "many-tags": changed(lambda nb: nb["cells"][0]["metadata"].update(tags=[*TAGS, None])),
 }
 
 
 @pytest.mark.parametrize("data", INVALID_NOTEBOOKS.values(), ids=INVALID_NOTEBOOKS.keys())
-def test_invalid_notebook_fails(root, data):
+def test_invalid_notebook_fails_quickly(root, data):
     add(root, nb=data)
+    start = time.monotonic()
     problems, _ = check(root)
+    assert time.monotonic() - start < 2  # jsonschema took 6 s on many-outputs, 8 on many-tags
     assert {problem.rule for problem in problems} == {"format"}
-    assert all(len(problem.message) <= 300 for problem in problems)
-
-
-def test_deeply_nested_cells_are_reported(root):
-    add(root, nb=EMPTY.replace(b"[]", b"[" * 800 + b"]" * 800) % b"")
-    problems, _ = check(root)
-    assert problems and all(problem.message.startswith("cells[0]: ") for problem in problems)
 
 
 def test_nbformat_4_4_without_cell_ids_passes(root):
@@ -476,6 +488,14 @@ def test_command_runs_as_a_module(root):
     assert (result.returncode, result.stdout) == (0, NO_NOTEBOOKS)
 
 
-def test_messages_escape_control_characters():
+def test_messages_escape_control_characters_and_are_short():
     problem = Problem("folder", "notebooks/a\n::error::b", "c\x1b")
     assert str(problem) == "notebooks/a\\n::error::b: c\\x1b"
+    assert str(Problem("slug", "a", "b" * 400)) == "a: " + "b" * 299 + "…"
+
+
+def test_command_prints_at_most_10_problems_for_each_file(root, capsys):
+    add(root, meta=edit(NEW, r"^topics:.*$", f"topics: [{', '.join(TAGS[:15])}]"))
+    assert main([str(root / "notebooks")]) == 1
+    assert capsys.readouterr().out.splitlines()[10:] == [
+        f"notebooks/{SLUG}/meta.yml: and 5 more problem(s)", "15 problem(s) found."]

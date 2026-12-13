@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 from jsonschema import Draft202012Validator
 
 from notes_tools.validate import load_meta
@@ -34,4 +33,4 @@ def example():
 
 @pytest.fixture(scope="session")
 def topics():
-    return yaml.safe_load(TOPICS_PATH.read_text(encoding="utf-8"))
+    return load_meta(TOPICS_PATH.read_text(encoding="utf-8"))
