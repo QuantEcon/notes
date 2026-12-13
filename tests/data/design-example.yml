@@ -2,9 +2,8 @@
 # docs/design.md), copied unchanged except for two placeholders, which are given
 # concrete values: source.ref (3f2c9e1... in the design) and legacy.id (5c3f...).
 #
-# The topic dynamic-programming is not in topics.yml. The schema does not check topic
-# membership, so this example passes it, but the validation script, which does, will
-# reject this topic until the owner rules on adding it or changing the example.
+# The design's example uses the topic dynamic-programming, which is not in topics.yml.
+# This fixture tests the schema only, and the schema does not check topic membership.
 slug: mccall-search-model          # immutable
 title: Job search with the McCall model
 authors:

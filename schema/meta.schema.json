@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/QuantEcon/notes/blob/main/schema/meta.schema.json",
   "title": "QuantEcon Notes notebook metadata",
-  "description": "The meta.yml in every notebooks/<slug>/ folder, as in section 4.2 of the design (QuantEcon/project-notes, docs/design.md). Unknown fields are rejected. Load meta.yml with dates kept as strings: a YAML 1.1 loader such as PyYAML's turns 2027-02-01 into a date object, which fails the checks below. The validation script, not this schema, checks that each topic is in topics.yml, that a licence follows the full SPDX grammar with identifiers from the SPDX licence list, and that a folder on main is published.",
+  "description": "The meta.yml in every notebooks/<slug>/ folder, as in section 4.2 of the design (QuantEcon/project-notes, docs/design.md). Unknown fields are rejected. Load meta.yml with dates kept as strings: a YAML 1.1 loader such as PyYAML's turns 2027-02-01 into a date object, which fails the checks below. The validation script, not this schema, checks that each topic is in topics.yml, that each date is a real calendar date, that a licence follows the full SPDX grammar with identifiers from the SPDX licence list, and that a folder on main is published.",
   "$comment": "Every anchored pattern has a sibling not: {pattern: \"\\n\"}. jsonschema uses Python's re, where $ also matches before a final newline, so without it \"mccall-search-model\\n\" would pass; ECMA-262 engines reject it either way.",
   "type": "object",
   "required": ["slug", "title", "authors", "summary", "level", "topics", "language", "license", "ai_level"],
@@ -27,7 +27,7 @@
         "additionalProperties": false,
         "properties": {
           "name": {
-            "description": "The name shown on the page. A contributor under 18 gives a first name or a pseudonym (design, section 2).",
+            "description": "The name shown on the page. A contributor under 18 follows the naming rule in section 2 of the design.",
             "$ref": "#/$defs/text"
           },
           "github": {
@@ -85,11 +85,11 @@
       ]
     },
     "published": {
-      "description": "The date of publication on Notes, YYYY-MM-DD. Written at publication, together with updated and discussion.",
+      "description": "The date of publication on Notes, YYYY-MM-DD. Written at publication, together with updated and discussion. The schema cannot require it after publication, because it cannot tell that a notebook is published; the validation script requires it for every folder on main.",
       "$ref": "#/$defs/date"
     },
     "updated": {
-      "description": "The date of the last change to the notebook, YYYY-MM-DD. Equal to published until the notebook is updated.",
+      "description": "The date of the last change to the notebook, YYYY-MM-DD. Equal to published until the notebook is updated. Written at publication, together with published and discussion. The schema cannot require it after publication, because it cannot tell that a notebook is published; the validation script requires it for every folder on main.",
       "$ref": "#/$defs/date"
     },
     "ai_level": {
@@ -113,7 +113,7 @@
       "not": { "pattern": "\\n" }
     },
     "discussion": {
-      "description": "The number of the notebook's GitHub Discussion in QuantEcon/notes. Written by the publish action, so absent before publication and required after: a notebook has published, updated and discussion together or none of them.",
+      "description": "The number of the notebook's GitHub Discussion in QuantEcon/notes. Written by the publish action, together with published and updated, so a notebook has all three or none of them. The schema cannot require it after publication, because it cannot tell that a notebook is published; the validation script requires it for every folder on main.",
       "type": "integer",
       "minimum": 1
     },
@@ -202,12 +202,13 @@
       "not": { "pattern": "\\n" }
     },
     "text": {
-      "description": "A non-empty string with at least one character that is not a space.",
+      "description": "A string with at least one character that is not white space, a control character or a format character.",
+      "$comment": "The class lists, as code-point ranges, every character in the Basic Multilingual Plane of Unicode 15.1 categories Cc, Cf, Zs, Zl and Zp, plus those Python or ECMA-262 treat as white space, so that both engines agree; \\S would not (U+FEFF, U+001C, U+0085). Format characters outside the Basic Multilingual Plane are not listed.",
       "type": "string",
-      "pattern": "\\S"
+      "pattern": "[^\\u0000-\\u0020\\u007F-\\u00A0\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u1680\\u180E\\u2000-\\u200F\\u2028-\\u202F\\u205F-\\u2064\\u2066-\\u206F\\u3000\\uFEFF\\uFFF9-\\uFFFB]"
     },
     "date": {
-      "description": "A calendar date, YYYY-MM-DD. The pattern does the check, since format is not enforced by default; it does not catch dates such as 2027-02-30.",
+      "description": "A calendar date, YYYY-MM-DD. The pattern does the check, since format is not enforced by default. It lets through dates that do not exist, such as 2027-02-30, 2027-04-31 or 2027-02-29; the validation script checks those.",
       "type": "string",
       "format": "date",
       "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$",

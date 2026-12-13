@@ -35,12 +35,43 @@ def assert_rejected(validator, meta, field):
     ), [error.message for error in errors]
 
 
-# The pattern for ai_used_for in the Community Library: QuantEcon/community-library,
-# schemas/solution-metadata.schema.json, commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f.
-COMMUNITY_LIBRARY_AI_USED_FOR = (
-    "^(drafting|editing|code|derivation checks|literature|figures)"
-    "(, (drafting|editing|code|derivation checks|literature|figures))*$"
-)
+# A copy of the AI-disclosure definitions and rule in the Community Library:
+# QuantEcon/community-library, schemas/solution-metadata.schema.json,
+# commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f.
+COMMUNITY_LIBRARY_AI_LEVEL = {
+    "description": (
+        "How the text and code were produced: 0 No AI, 1 AI-edited, 2 AI-assisted, "
+        "3 AI-generated. Report the highest category that applies to any substantial part."
+    ),
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 3,
+    "x-categories": [
+        {"level": 0, "word": "No AI", "summary": "No AI was used."},
+        {"level": 1, "word": "AI-edited", "summary": "People wrote it; AI suggested edits."},
+        {
+            "level": 2,
+            "word": "AI-assisted",
+            "summary": "AI drafted some or most of it; people edited it throughout.",
+        },
+        {"level": 3, "word": "AI-generated", "summary": "AI drafted it; people edited it lightly."},
+    ],
+}
+COMMUNITY_LIBRARY_AI_USED_FOR = {
+    "description": (
+        "What AI was used for, comma-separated, from: drafting, editing, code, "
+        "derivation checks, literature, figures. Required when ai_level is above 0."
+    ),
+    "type": "string",
+    "pattern": (
+        "^(drafting|editing|code|derivation checks|literature|figures)"
+        "(, (drafting|editing|code|derivation checks|literature|figures))*$"
+    ),
+}
+COMMUNITY_LIBRARY_AI_RULE = {
+    "if": {"properties": {"ai_level": {"minimum": 1}}, "required": ["ai_level"]},
+    "then": {"required": ["ai_used_for"]},
+}
 
 # Each case changes one field of the design's example: (path, value, field the error is about).
 INVALID = [
@@ -135,6 +166,14 @@ INVALID = [
     (("source", "path"), "search/\nmccall.ipynb", "path"),
     (("authors", 0, "github"), "aauthor\n", "github"),
     (("ai_used_for",), "editing\n", "ai_used_for"),
+    (("authors", 0, "orcid"), "0000-0000-0000-0000\n", "orcid"),
+    (("source", "repo"), "aauthor/macro-notebooks\n", "repo"),
+    # More rules, each with a case that fails if the rule is removed.
+    (("authors", 0, "name"), "   ", "name"),
+    (("source", "repo"), "aauthor/..", "repo"),
+    (("source", "repo"), "aauthor/.", "repo"),
+    (("license",), "CC-BY-4.0AND MIT", "license"),  # operator needs white space or ( ) before
+    (("license",), "MIT ORApache-2.0", "license"),  # and after
 ]
 
 
@@ -164,6 +203,25 @@ def test_invalid_field_is_rejected(validator, example, case):
     path, value, field = case
     change(example, path, value)
     assert_rejected(validator, example, field)
+
+
+# Text: title, summary and author names need a visible character, in Python as in ECMA-262.
+
+TEXT_FIELDS = [("title",), ("summary",), ("authors", 0, "name")]
+INVISIBLE = ["﻿", "\x1c", "\x85", "​", "\x00", "　 "]
+
+
+@pytest.mark.parametrize("path", TEXT_FIELDS, ids=[".".join(map(str, path)) for path in TEXT_FIELDS])
+@pytest.mark.parametrize("value", INVISIBLE, ids=[ascii(value) for value in INVISIBLE])
+def test_text_without_a_visible_character_is_rejected(validator, example, path, value):
+    change(example, path, value)
+    assert_rejected(validator, example, path[-1])
+
+
+@pytest.mark.parametrize("value", ["Recherche d'emploi", "\U0001f4c8 Growth", "経済学"])
+def test_text_in_any_script_is_accepted(validator, example, value):
+    example["title"] = value
+    assert_valid(validator, example)
 
 
 # Licence
@@ -223,23 +281,30 @@ def test_not_stated_is_accepted_with_a_legacy_id(validator, example):
 
 # Discussion: written at publication with published and updated.
 
+PUBLICATION = ["published", "updated", "discussion"]
 
-def test_discussion_is_required_after_publication(validator, example):
-    del example["discussion"]
-    assert_rejected(validator, example, "discussion")
+
+@pytest.mark.parametrize("removed", PUBLICATION)
+def test_publication_field_is_required_after_publication(validator, example, removed):
+    """Removing one of the three from a published notebook is rejected, and named."""
+    del example[removed]
+    assert_rejected(validator, example, removed)
 
 
 def test_discussion_is_optional_before_publication(validator, example):
-    for field in ("published", "updated", "discussion"):
+    for field in PUBLICATION:
         del example[field]
     assert_valid(validator, example)
 
 
-@pytest.mark.parametrize("kept", ["published", "updated", "discussion"])
+@pytest.mark.parametrize("kept", PUBLICATION)
 def test_publication_fields_come_together(validator, example, kept):
-    for field in {"published", "updated", "discussion"} - {kept}:
+    """Keeping one of the three is rejected, and each missing one is named."""
+    missing = [field for field in PUBLICATION if field != kept]
+    for field in missing:
         del example[field]
-    assert_rejected(validator, example, kept)
+    for field in missing:
+        assert_rejected(validator, example, field)
 
 
 # AI disclosure
@@ -263,20 +328,20 @@ def test_ai_used_for_takes_several_uses(validator, example):
     assert_valid(validator, example)
 
 
+def without(definition, *keys):
+    return {key: value for key, value in definition.items() if key not in keys}
+
+
 def test_ai_fields_unchanged_from_community_library_copy(schema):
     """Guards against local edits only.
 
-    It compares the schema with a copy of the Community Library's definitions taken
-    at commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f, kept in this file. It cannot
-    notice a later change in the library itself.
+    It compares ai_level, ai_used_for and the rule that ties them, in full, with the
+    copy of the Community Library's definitions above, taken at commit
+    4e6faab02b1a40f9d2d9da6c5743032c11340e4f. Only the $comment fields and the newline
+    guard on ai_used_for are local. It cannot notice a later change in the library.
     """
-    ai_level = schema["properties"]["ai_level"]
-    assert (ai_level["type"], ai_level["minimum"], ai_level["maximum"]) == ("integer", 0, 3)
-    assert [category["word"] for category in ai_level["x-categories"]] == [
-        "No AI",
-        "AI-edited",
-        "AI-assisted",
-        "AI-generated",
-    ]
-    ai_used_for = schema["properties"]["ai_used_for"]
-    assert (ai_used_for["type"], ai_used_for["pattern"]) == ("string", COMMUNITY_LIBRARY_AI_USED_FOR)
+    properties = schema["properties"]
+    assert without(properties["ai_level"], "$comment") == COMMUNITY_LIBRARY_AI_LEVEL
+    assert without(properties["ai_used_for"], "$comment", "not") == COMMUNITY_LIBRARY_AI_USED_FOR
+    rules = [without(rule, "$comment") for rule in schema["allOf"]]
+    assert COMMUNITY_LIBRARY_AI_RULE in rules
