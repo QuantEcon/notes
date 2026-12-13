@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/QuantEcon/notes/blob/main/schema/meta.schema.json",
+  "title": "QuantEcon Notes notebook metadata",
+  "description": "The meta.yml in every notebooks/<slug>/ folder, as in section 4.2 of the design (QuantEcon/project-notes, docs/design.md). Unknown fields are rejected. Load meta.yml with dates kept as strings: a YAML 1.1 loader such as PyYAML's turns 2027-02-01 into a date object, which fails the checks below. Whether each topic is in topics.yml is checked by the validation script, not by this schema.",
+  "type": "object",
+  "required": ["slug", "title", "authors", "summary", "level", "topics", "language", "license", "ai_level"],
+  "additionalProperties": false,
+  "properties": {
+    "slug": {
+      "description": "The notebook's address and folder name: lowercase letters and digits in words joined by single hyphens, at most 80 characters. Proposed from the title at submission, fixed at publication, never changed.",
+      "$ref": "#/$defs/slug",
+      "maxLength": 80
+    },
+    "title": {
+      "description": "The notebook's title. It can change; the slug does not.",
+      "$ref": "#/$defs/text"
+    },
+    "authors": {
+      "description": "The notebook's authors, in the order shown. No email or other contact detail belongs here.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The name shown on the page. A contributor under 18 gives a first name or a pseudonym (design, section 2).",
+            "$ref": "#/$defs/text"
+          },
+          "github": {
+            "description": "A GitHub username, without the @. Optional. A login typed into the upload form is not verified and is never mentioned.",
+            "$comment": "Same pattern as maintainers in the Community Library schema (QuantEcon/community-library, schemas/solution-metadata.schema.json, commit 4e6faab).",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$"
+          },
+          "orcid": {
+            "description": "An ORCID iD, such as 0000-0002-1825-0097, without the https://orcid.org/ prefix. Optional. The check digit is not verified.",
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$"
+          }
+        }
+      }
+    },
+    "summary": {
+      "description": "One or two sentences, shown on the notebook's card.",
+      "$ref": "#/$defs/text"
+    },
+    "level": {
+      "description": "The audience the notebook is written for (design, section 2).",
+      "enum": ["school", "undergraduate", "graduate", "research"]
+    },
+    "topics": {
+      "description": "Topic slugs from topics.yml, at least one. Membership in topics.yml is checked by the validation script.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/slug" }
+    },
+    "language": {
+      "description": "The notebook's programming language.",
+      "enum": ["python", "julia", "r", "other"]
+    },
+    "license": {
+      "description": "The notebook's licence, as an SPDX licence expression such as CC-BY-4.0 AND MIT. not-stated is allowed only for a migrated notebook, one with legacy.id (design, section 8).",
+      "$comment": "A shape check, not the full SPDX grammar: identifiers joined by AND, OR or WITH (upper case, single spaces), with one level of parentheses. Identifiers are not checked against the SPDX licence list. The not clause rejects an operator, or not-stated, where an identifier should be. The not-stated rule itself is in allOf below.",
+      "anyOf": [
+        { "const": "not-stated" },
+        {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9.-]*\\+?|\\([A-Za-z0-9][A-Za-z0-9.-]*\\+?(?: (?:AND|OR|WITH) [A-Za-z0-9][A-Za-z0-9.-]*\\+?)*\\))(?: (?:AND|OR|WITH) (?:[A-Za-z0-9][A-Za-z0-9.-]*\\+?|\\([A-Za-z0-9][A-Za-z0-9.-]*\\+?(?: (?:AND|OR|WITH) [A-Za-z0-9][A-Za-z0-9.-]*\\+?)*\\)))*$",
+          "not": { "pattern": "(?:^| (?:AND|OR|WITH) )\\(?(?:AND|OR|WITH|not-stated)(?![A-Za-z0-9.+-])" }
+        }
+      ]
+    },
+    "published": {
+      "description": "The date of publication on Notes, YYYY-MM-DD. Written at publication, together with updated and discussion.",
+      "$ref": "#/$defs/date"
+    },
+    "updated": {
+      "description": "The date of the last change to the notebook, YYYY-MM-DD. Equal to published until the notebook is updated.",
+      "$ref": "#/$defs/date"
+    },
+    "ai_level": {
+      "description": "How the text and code were produced: 0 No AI, 1 AI-edited, 2 AI-assisted, 3 AI-generated. Report the highest category that applies to any substantial part.",
+      "$comment": "Copied from the Community Library: QuantEcon/community-library, schemas/solution-metadata.schema.json, commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f. Keep the name, type and values the same as there.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3,
+      "x-categories": [
+        { "level": 0, "word": "No AI", "summary": "No AI was used." },
+        { "level": 1, "word": "AI-edited", "summary": "People wrote it; AI suggested edits." },
+        { "level": 2, "word": "AI-assisted", "summary": "AI drafted some or most of it; people edited it throughout." },
+        { "level": 3, "word": "AI-generated", "summary": "AI drafted it; people edited it lightly." }
+      ]
+    },
+    "ai_used_for": {
+      "description": "What AI was used for, comma-separated, from: drafting, editing, code, derivation checks, literature, figures. Required when ai_level is above 0.",
+      "$comment": "Copied from the Community Library: QuantEcon/community-library, schemas/solution-metadata.schema.json, commit 4e6faab02b1a40f9d2d9da6c5743032c11340e4f. Keep the name, type and values the same as there.",
+      "type": "string",
+      "pattern": "^(drafting|editing|code|derivation checks|literature|figures)(, (drafting|editing|code|derivation checks|literature|figures))*$"
+    },
+    "discussion": {
+      "description": "The number of the notebook's GitHub Discussion in QuantEcon/notes. Written by the publish action, so absent before publication and required after: a notebook has published, updated and discussion together or none of them.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "pick": {
+      "description": "Whether the notebook is an editor's pick.",
+      "type": "boolean",
+      "default": false
+    },
+    "status": {
+      "description": "active, or archived for a notebook that no longer runs. An archived notebook stays published.",
+      "enum": ["active", "archived"],
+      "default": "active"
+    },
+    "source": {
+      "description": "For a linked notebook only: where the stored snapshot was taken from (design, section 4.1).",
+      "type": "object",
+      "required": ["repo", "path", "ref"],
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "description": "The author's GitHub repository, as owner/name.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\\.\\.?$)[A-Za-z0-9._-]{1,100}$"
+        },
+        "path": {
+          "description": "The notebook's path in that repository, relative, ending in .ipynb, with no . or .. part.",
+          "type": "string",
+          "pattern": "^(?:(?!\\.\\.?/)[^/\\\\]+/)*[^/\\\\]+\\.ipynb$"
+        },
+        "ref": {
+          "description": "The full 40-character commit hash of the snapshot, in lower case. Never a branch or tag name.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "legacy": {
+      "description": "For a notebook migrated from the first site only.",
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "The notebook's submission id on the first site (QuantEcon/Bookshelf), a MongoDB ObjectId of 24 lower-case hex characters. Used to forward /submission/<id> to the new page.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{24}$"
+        }
+      }
+    }
+  },
+  "dependentRequired": {
+    "published": ["updated", "discussion"],
+    "updated": ["published", "discussion"],
+    "discussion": ["published", "updated"]
+  },
+  "allOf": [
+    {
+      "$comment": "not-stated is a licence only for a migrated notebook (design, sections 4.2 and 8).",
+      "if": {
+        "properties": { "license": { "const": "not-stated" } },
+        "required": ["license"]
+      },
+      "then": { "required": ["legacy"] }
+    },
+    {
+      "$comment": "Copied from the Community Library schema, commit 4e6faab: ai_used_for is required when ai_level is above 0.",
+      "if": {
+        "properties": { "ai_level": { "minimum": 1 } },
+        "required": ["ai_level"]
+      },
+      "then": { "required": ["ai_used_for"] }
+    }
+  ],
+  "$defs": {
+    "slug": {
+      "description": "Lowercase letters and digits in words joined by single hyphens, such as mccall-search-model.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "text": {
+      "description": "A non-empty string with at least one character that is not a space.",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "date": {
+      "description": "A calendar date, YYYY-MM-DD. The pattern does the check, since format is not enforced by default; it does not catch dates such as 2027-02-30.",
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$"
+    }
+  }
+}
