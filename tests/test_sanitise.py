@@ -2,7 +2,8 @@
 notebook is unchanged, sanitising is idempotent and the report lists every change.
 
 Results are checked by scan, which is written apart from the sanitiser: it looks for
-script vectors as a browser parses HTML, with Python's HTML parser.
+script vectors as a browser parses HTML, with Python's HTML parser, and for the markdown
+extensions and metadata through which Quarto 1.11 and mystmd 1.15 load or run anything.
 """
 
 import html
@@ -22,7 +23,7 @@ from notes_tools.sanitise import Rejected, main, sanitise, sanitise_file
 
 TESTS = Path(__file__).resolve().parent
 CLEAN = TESTS / "data" / "clean.ipynb"
-# What each notebook in tests/hostile attacks. The last two are rejected; the rest are
+# What each notebook in tests/hostile attacks. Those in REJECTED are rejected; the rest are
 # neutralised.
 INDEX = {
     "base-href": "<base href> in markdown and in a text/html output",
@@ -32,7 +33,7 @@ INDEX = {
     "data-html-url": "data:text/html links, and an SVG data URL as an img src",
     "form": "a form, an input and a button with formaction",
     "iframe-srcdoc": "an iframe with srcdoc in an output, and an iframe in markdown",
-    "image-not-base64": "a PNG output and a PNG attachment that are not base64 data",
+    "image-not-base64": "PNG outputs and a PNG attachment that are not base64 data",
     "javascript-link-html": "javascript: and vbscript: links in HTML",
     "javascript-link-markdown": "javascript: in a markdown link, image, definition and autolink",
     "javascript-output": "an application/javascript output, with nothing else",
@@ -54,10 +55,23 @@ INDEX = {
     "svg-script-output": "an image/svg+xml output with <script>",
     "unknown-mime": "unknown output types, one output with nothing else",
     "widget": "a widget view output and widget state in the notebook metadata",
+    "pandoc-attributes": "Pandoc {onclick=...} on an image, span, code, heading, div, fence, link",
+    "front-matter": "Quarto front matter in a raw cell and in a quote: includes, execution",
+    "shortcodes": "Quarto {{< include >}} and {{% %}} in markdown, a stream and text/plain",
+    "link-whitespace": "Unicode spaces before javascript:, lenient <javascript: links, a bare one",
+    "tex-href": "\\href and \\url in maths, in markdown and in text/latex and text/markdown",
+    "myst-syntax": "MyST anywidget, iframe, card :link:, include, and button and eval roles",
+    "json-output": "JSON outputs whose values are a list and an integer",
+    "fence-break": "a line of ``` that ends Quarto's fence in a stream, text/plain, HTML, an error",
+    "quarto-metadata": "metadata Quarto or mystmd read, a stream name, an attachment path",
     "nested-forever": "tags nested so that each pass uncovers another <script>",
     "not-a-notebook": "a file that is not a valid notebook",
+    "cell-option": "a Quarto #| output: asis option, which makes a stream raw HTML",
+    "shortcode-in-code": "a Quarto shortcode in code, which Quarto expands",
+    "language-name": "a kernel language that Quarto writes into code fences",
 }
-REJECTED = {"nested-forever", "not-a-notebook"}
+REJECTED = {"nested-forever", "not-a-notebook", "cell-option", "shortcode-in-code",
+            "language-name"}
 NEUTRALISED = sorted(INDEX.keys() - REJECTED)
 
 ALLOWED = {"text/plain", "text/html", "text/markdown", "text/latex", "image/png", "image/jpeg",
@@ -67,6 +81,19 @@ BAD_TAGS = set("""applet audio base body button embed foreignobject form frame f
     portal script select source style svg template textarea track use video xmp""".split())
 BAD_ATTRIBUTES = {"action", "background", "formaction", "srcdoc", "style", "xmlns"}
 URL_ATTRIBUTES = {"href", "src", "action", "formaction", "poster", "data", "xlink:href"}
+CELL_KEYS = {"collapsed", "scrolled", "jupyter", "tags", "editable", "deletable", "slideshow",
+             "execution", "ExecuteTime", "raw_mimetype", "format"}  # Quarto ignores them
+MARKS = r"^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*"  # quote and list marks before a block
+EXTENSIONS = re.compile(rf"""
+    {MARKS}(?:`{{3,}}|~{{3,}}).*\{{     # a fence with attributes, a raw format or a directive
+  | {MARKS}:::                       # a fenced div or MyST colon fence
+  | (?<!\\)\{{[^}}]+\}}`               # a MyST role
+  | (?<!\\)(?:\\\\)*\\(?:href|url|style|class|cssId|data|bbox|require|mmlToken)(?![A-Za-z])
+  | (?<![A-Za-z0-9])(?i:(?:java|vb|live)script):  # a bare URL, which Pandoc may link
+""", re.M | re.X)
+ATTRIBUTES = re.compile(r"\{\s*(?:[#.][^\W\d_]|=[\w-]|-[\s}]|[^\W\d_][\w:.-]*\s*=)")
+SHORTCODE = re.compile(r"\{\{[<%]")
+SPACES = "".join(char for char in map(chr, range(0x3001)) if char.isspace() or char <= " ")
 
 
 def join(value):
@@ -75,7 +102,7 @@ def join(value):
 
 def unsafe_url(url):
     url = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", html.unescape(url))
-    url = re.sub("[\t\n\r]", "", url).lstrip("".join(map(chr, range(33))))
+    url = re.sub("[\t\n\r]", "", url).lstrip(SPACES)  # as browsers, and Pandoc for Unicode
     return (re.match(r"(javascript|vbscript|livescript|data):", url, re.I) is not None
             and re.match(r"data:image/(png|jpeg|gif)[;,]", url, re.I) is None)
 
@@ -108,16 +135,77 @@ def scan_text(text):
               if name.lower() in BAD_TAGS]
     for target in re.findall(r"\][(:]\s*<?\s*([^ <>]*)", text):
         found += [f"link to {target}"] if unsafe_url(target) else []
-    for target in re.findall(r"<([A-Za-z][A-Za-z0-9+.-]*:[^\s<>]*)>", text):
-        found += [f"autolink to {target}"] if unsafe_url(target) else []
+    for target in re.findall(r"<([A-Za-z][A-Za-z0-9+.-]+:[^ \t\n\r][^ \t\n\r<>]*)", text):
+        found += [f"autolink to {target}"] if unsafe_url(target) else []  # Pandoc needs no ">"
     return found
 
 
+def scan_markdown(text):
+    """Markdown extensions in text that Quarto or mystmd read, which can load or run anything."""
+    found = [match.group() for match in EXTENSIONS.finditer(text)] + SHORTCODE.findall(text)
+    for match in ATTRIBUTES.finditer(text):  # after whitespace, "]", ")", "`" or a "\\" pair
+        before = text[:match.start()]
+        slashes = len(before) - len(before.rstrip("\\"))
+        if slashes % 2 == 0 and (slashes or before[-1:] in ("", "]", ")", "`")
+                                 or before[-1].isspace()):
+            found.append(match.group())
+    lines = [line.strip(" \t\r>") for line in text.split("\n")]
+    found += [f"front matter on line {number}" for number, line in enumerate(lines[:-1])
+              if line == "---" and not (number and lines[number - 1]) and lines[number + 1]]
+    return found
+
+
+def strings(value):
+    """Every string in a JSON value, keys included."""
+    if isinstance(value, dict):
+        yield from (text for pair in value.items() for item in pair for text in strings(item))
+    elif isinstance(value, list):
+        yield from (text for item in value for text in strings(item))
+    elif isinstance(value, str):
+        yield value
+
+
+def scan_metadata(metadata, keys):
+    """Keys that Quarto or mystmd read, and strings they could break out of as attributes."""
+    found = [f"metadata.{key}" for key in metadata.keys() - keys]
+    return found + [text for text in strings(metadata) if re.search(r"[\\'\"{}<>\0-\x1f]", text)]
+
+
 def scan(nb):
-    """Script vectors left in a notebook, other than in code, streams and errors."""
-    found = ["metadata.widgets"] if "widgets" in nb["metadata"] else []
+    """Script vectors left in a notebook: in HTML and markdown as browsers, Quarto and mystmd
+    read them, and in what Quarto reads from code, outputs, metadata and attachment names."""
+    found = scan_metadata(nb["metadata"], {"kernelspec", "language_info"})
+    names = [nb["metadata"].get(key, {}).get(name) for key, name in [
+        ("kernelspec", "name"), ("kernelspec", "language"), ("language_info", "name")]]
+    found += [name for name in names if name and re.search(r"[^\w+#.-]", name)]
     for cell in nb["cells"]:
-        texts = [] if cell["cell_type"] == "code" else [join(cell["source"])]
+        found += scan_metadata(cell["metadata"], CELL_KEYS)
+        source, html_texts, texts, plain, fenced = join(cell["source"]), [], [], [], []
+        if cell["cell_type"] == "code":
+            found += re.findall(r"^[ \t]*(?:#|//|--|%%?|!|\*|/\*?|\(\*|;)[ \t]*\|.*", source, re.M)
+            found += SHORTCODE.findall(source)  # Quarto fences code safely
+        elif cell["metadata"].get("raw_mimetype") == "text/html":
+            html_texts.append(source)
+        else:
+            texts.append(source)
+        for name, bundle in cell.get("attachments", {}).items():
+            if "/" in name or "\\" in name or name.startswith(".") or re.search(r"[^\w .-]", name) \
+                    or not name.lower().endswith((".png", ".jpg", ".jpeg", ".gif")):
+                found.append(f"attachment {name}")
+            found += [mime for mime in bundle if not mime.startswith("image/")]
+        for output in cell.get("outputs", []):
+            if output["output_type"] == "stream":
+                plain.append(join(output["text"]))
+                found += [] if output["name"] in ("stdout", "stderr") else [output["name"]]
+            elif output["output_type"] == "error":  # as Quarto writes it in a ``` fence
+                fenced.append(f"{output['ename']}: {output['evalue']}\n" +
+                              "\n".join(output["traceback"]))  # shortcodes are not expanded
+            for mime, value in output.get("metadata", {}).items():
+                if "/" in mime and not (isinstance(value, dict) and all(
+                        type(item) in (int, float, bool) for item in value.values())):
+                    found.append(f"output metadata {mime}")
+            found += [text for text in strings(output.get("metadata", {}))
+                      if re.search(r"[\\'\"{}<>\0-\x1f]", text)]
         bundles = list(cell.get("attachments", {}).values())
         bundles += [output["data"] for output in cell.get("outputs", []) if "data" in output]
         for bundle in bundles:
@@ -127,18 +215,27 @@ def scan(nb):
                 elif mime.startswith("image/"):
                     found += [] if re.fullmatch(r"[A-Za-z0-9+/=\s]*", join(value)) else [mime]
                 else:
-                    texts.append(join(value))
-        found += [vector for text in texts for vector in scan_text(text)]
+                    {"text/html": html_texts, "text/plain": plain}.get(mime, texts).append(
+                        join(value))
+        found += [vector for text in html_texts + texts for vector in scan_text(text)]
+        found += [vector for text in texts for vector in scan_markdown(text)]
+        found += [code for text in plain for code in SHORTCODE.findall(text)]
+        found += [code for text in html_texts for code in re.findall(r"\{\{<", text)]
+        fenced += [join(output["data"]["text/latex"]) for output in cell.get("outputs", [])
+                   if "text/latex" in output.get("data", {})]
+        fenced += [source] if cell["cell_type"] == "raw" else []
+        found += [end for text in plain + html_texts + fenced  # in a fence, Quarto's or not
+                  for end in re.findall(r"(?:^|\r)[ \t]*`{3}", text, re.M)]
     return found
 
 
 def unreported(before, after, changes):
     """Assert that only the parts the sanitiser may change differ, and return the
     differences that no change reports and the changes that report none."""
-    found, metadata = set(), before["metadata"]
-    if after["metadata"] != metadata:
-        assert after["metadata"] == {key: metadata[key] for key in metadata if key != "widgets"}
-        found.add((None, None, "metadata.widgets"))
+    metadata = before["metadata"]
+    gone = metadata.keys() - after["metadata"].keys()
+    assert after["metadata"] == {key: metadata[key] for key in metadata.keys() - gone}
+    found = {(None, None, f"metadata.{key}") for key in gone}
     reported = {(change.cell, change.output, change.what) for change in changes}
 
     def same_except(old, new, keys):
@@ -156,10 +253,14 @@ def unreported(before, after, changes):
         outputs = list(enumerate(old.get("outputs", [])))
         for number, output in outputs:
             if number in removed:
-                found |= {(index, number, mime) for mime in [*output["data"], "output"]}
+                found |= {(index, number, mime) for mime in [*output.get("data", {}), "output"]}
         kept = [pair for pair in outputs if pair[0] not in removed]
         for (number, output), result in zip(kept, new.get("outputs", []), strict=True):
-            same_except(output, result, {"data", "metadata"})
+            fields = {"text", "ename", "evalue", "traceback"}
+            gone = same_except(output, result, {"data", "metadata", *fields})
+            found |= {(index, number, f"metadata.{key}") for key in gone}
+            found |= {(index, number, "text" if key == "text" else "error") for key in fields
+                      if output.get(key) != result.get(key)}
             data = result.get("data", {})
             found |= {(index, number, mime) for mime, value in output.get("data", {}).items()
                       if value != data.get(mime)}
@@ -176,11 +277,14 @@ def notebook(text):
         return {"cell_type": kind, "id": kind + str(len(fields)), "metadata": {}, "source": text,
                 **fields}
 
-    data = dict.fromkeys(["text/html", "text/markdown", "text/latex"], text)
+    data = dict.fromkeys(["text/html", "text/markdown", "text/latex", "text/plain"], text)
     return {"cells": [
         cell("markdown"), cell("raw"), {**cell("raw"), "metadata": {"format": "text/html"}},
-        cell("code", execution_count=1, outputs=[
-            {"output_type": "display_data", "metadata": {}, "data": data}]),
+        {**cell("raw"), "metadata": {"raw_mimetype": "text/html"}},
+        cell("code", execution_count=1, source="x", outputs=[
+            {"output_type": "display_data", "metadata": {}, "data": data},
+            {"output_type": "stream", "name": "stdout", "text": text},
+            {"output_type": "error", "ename": text, "evalue": text, "traceback": [text]}]),
     ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
 
 
@@ -227,7 +331,7 @@ def test_clean_notebook_is_unchanged(tmp_path, capsys):
     ("`cd notebooks/<slug>`", "`cd notebooks/< slug>`"),
     ("<td colspan=2>", '<td colspan="2">'),  # rewritten by nh3
     ("<img src=x onerror=alert(1)>", '<img src="x">'),
-    ("[a](javascript:alert(1)) and <script>", "[a](#javascript:alert(1)) and "),
+    ("[a](javascript:alert(1)) and <script>", "[a](#javascript\\:alert(1)) and "),
 ])
 def test_markdown_is_changed_only_where_needed(text, result):
     nb = {"cells": [{"cell_type": "markdown", "id": "a", "metadata": {}, "source": text}],
@@ -240,7 +344,9 @@ TOKENS = ["<", ">", "</", "<!--", "-->", "--!>", "<?", "<!", "script", "img", "a
           "src=x", "href=", "style=", "javascript:", "jav&#x61;script:", "&#9;", "&#x3c;",
           "](", "]:", "[x]", "`", "```", "$", "$$", "\\", "\\(", "\\begin{a}", "\\end{a}", ":",
           "@", "data:text/html,", "\\:", "-", "<script>", "<img src=x onerror=alert(1)>",
-          "<svg onload=alert(1)>", "<a href=javascript:alert(1)>", "[a](javascript:alert(1))"]
+          "<svg onload=alert(1)>", "<a href=javascript:alert(1)>", "[a](javascript:alert(1))",
+          "{", "}", "{#a}", "{.b}", "{onclick=alert(1)}", "{=html}", "{{<", "{{%", "---", ":::",
+          "```{", "{x}`", "\\href", "\u00a0", "<javascript:alert(1)//", "#| ", "-", ">"]
 
 
 def test_random_markup_is_neutralised():
@@ -257,7 +363,7 @@ def test_random_markup_is_neutralised():
         assert sanitise(clean) == (clean, []), text
 
 
-@pytest.mark.parametrize("pattern", ["<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ",
+@pytest.mark.parametrize("pattern", ["{", "{a=", "<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ",
                                      "<img src=x onerror=alert(1)>", "](", "](&#9;", "<<b>"])
 def test_large_hostile_text_is_sanitised_in_time(pattern):
     nb = notebook(pattern * (300_000 // len(pattern)))

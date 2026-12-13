@@ -11,9 +11,10 @@ The rules are allowlists:
   Everything else is removed, and the output keeps its other representations: JavaScript,
   widget views, Plotly, Bokeh, Vega, JSON, SVG (it can carry script) and unknown types. An
   output with nothing left is removed. Output metadata for a removed type goes with it.
-- text/html, and raw cells marked as HTML, are cleaned by nh3 to TAGS and ATTRIBUTES, with
-  links to http, https, mailto or relative addresses. An img src may also be a PNG, JPEG or
-  GIF data URL or a cell attachment. No style, class or id is kept, so CSS loads nothing.
+- text/html, and raw cells whose raw_mimetype is text/html, are cleaned by nh3 to TAGS and
+  ATTRIBUTES, with links to http, https, mailto or relative addresses. An img src may also
+  be a PNG, JPEG or GIF data URL or a cell attachment. No style, class or id is kept, so CSS
+  loads nothing.
   Markdown link targets in it are treated as below, in case a renderer reads it as markdown.
 - Markdown (cells and text/markdown outputs), text/latex and other raw cells are changed
   only where needed, so that ordinary markdown, maths and code stay as written. A "<" that
@@ -25,10 +26,26 @@ The rules are allowlists:
   A link or image target with a scheme other than http, https, mailto, attachment or an
   image data URL gets a "#" in front, which makes it a fragment. Each of these is safe
   however a renderer reads code, maths and HTML; code and maths are found only to choose.
-- A cell attachment keeps only PNG, JPEG and GIF images.
-- Widget state, metadata.widgets, is removed.
-- A raw cell format other than plain text, LaTeX, markdown or HTML is removed.
-- Code cell sources, streams, errors and other metadata are kept: renderers show them as text.
+  A "<" and a scheme that is not allowed, which Pandoc links however the rest is written,
+  gets the space too. Schemes are read as browsers and Pandoc read them: after removing
+  character references, tabs, newlines, "\\" and leading spaces, Unicode ones included.
+- The renderer is not chosen (QuantEcon/project-notes#43), so markdown is made safe for both
+  Quarto (Pandoc markdown) and mystmd. Their extension syntax is neutralised with a "\\" or a
+  character reference, since a Notes submission keeps its metadata in meta.yml: Pandoc
+  attributes ({...} after "]", ")", "`", whitespace or "\\\\"), fence lines with a "{"
+  (attributes, raw blocks and every MyST directive, include among them), ":::" fences, MyST
+  roles, Quarto shortcodes ({{< and {{%), front matter ("---" becomes "***", also a rule),
+  bare javascript: URLs and the TeX commands in EXTENSIONS. No directive or role is allowed.
+- Metadata keeps only the keys that renderers do not read as options or write into HTML:
+  NOTEBOOK_METADATA (so widget state goes) and CELL_METADATA with plain values, a raw cell
+  format in RAW_FORMATS, and image sizes. A stream other than stdout or stderr is removed,
+  as Quarto writes its name into HTML. A cell attachment keeps only PNG, JPEG and GIF images
+  with plain file names, which Quarto writes as files.
+- Code is shown as code, but Quarto reads "#|" options in it and expands shortcodes in code,
+  streams and text/plain. Code with either rejects the notebook, as does a kernel or
+  language name that is not plain (Quarto writes it into code fences); shortcodes in streams
+  and text/plain are neutralised. A line of backticks in a stream, text/plain, an error,
+  HTML or LaTeX, which would end the fence Quarto puts it in, is spaced out.
 
 A text is sanitised again until it stops changing. One still changing after MAX_PASSES
 passes rejects the notebook, as does a file that notes-validate rejects as a notebook.
@@ -41,6 +58,7 @@ JSON, which dumps writes as nbformat does. Sanitising twice changes nothing more
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import html
 import json
@@ -75,7 +93,16 @@ ATTRIBUTES = {
 }
 RAW_FORMATS = {"text/plain", "text/latex", "latex", "text/markdown", "markdown", "text/html",
                "html"}
-KINDS = {"text/html": "html", "text/markdown": "markdown", "text/latex": "literal"}
+KINDS = {"text/html": "html", "text/markdown": "markdown", "text/latex": "literal",
+         "text/plain": "plain"}
+NOTEBOOK_METADATA = {"kernelspec", "language_info"}  # mystmd reads other keys as front matter
+# Quarto reads other cell metadata keys as cell options or writes them into HTML attributes.
+CELL_METADATA = {"collapsed", "scrolled", "jupyter", "tags", "editable", "deletable",
+                 "slideshow", "execution", "ExecuteTime"}
+PLAIN = re.compile(r"[^\\'\"{}<>\x00-\x1f]*")  # a metadata string that no renderer reads as syntax
+LANGUAGE = re.compile(r"[\w+#.-]*")
+STREAMS = {"stdout", "stderr"}
+ATTACHMENT_NAME = re.compile(r"\w[\w .-]*\.(?:png|jpe?g|gif)", re.I)  # Quarto writes it as a file
 MAX_PASSES = 5
 VOID = frozenset({"br", "col", "hr", "img", "wbr"})
 # Tags that an HTML parser drops outside a table, and the table they are cleaned in.
@@ -86,10 +113,9 @@ CONTEXT = {
     "col": "<table><colgroup>{}</colgroup></table>",
 }
 
-BASE64 = re.compile(r"[A-Za-z0-9+/=\s]*")
 SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
+LINK_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:(?=[^ \t\n\r])")  # Pandoc links <a+:x
 DATA_IMAGE = re.compile(r"data:image/(?:png|jpeg|gif)[;,]", re.I)
-SPACE_AND_CONTROLS = "".join(map(chr, range(33)))  # what browsers strip from a URL's start
 # A "<" that an HTML parser reads as the start of a tag, end tag, comment or declaration.
 OPENER = re.compile(r"<(?=[A-Za-z!?]|/[A-Za-z])")
 # A tag, ending at its ">", as an HTML parser reads it (HTML standard, section 13.2.5).
@@ -108,16 +134,46 @@ AUTOLINK = re.compile(r"<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[\w.!#$%&'*+/=
 # Where a link or image target starts: after "](" or "]:", spaces and an optional "<". Only
 # a target with ":", "&" or "\" in its first 100 characters can name a scheme, or one that
 # is cut short there while it might still be naming one. Some renderers (Python-Markdown)
-# end a target only at ")" or ">", and browsers remove tabs and newlines from URLs.
-TARGET = re.compile(r"""\][(:][\t\n\f\r ]*+(?:<(?=[^<>:&\\]{0,99}[:&\\]|[\0-\x20\w+.-]{100})
-    |(?!<)(?=[^ <>:&\\]{0,99}[:&\\]|[\0-\x1f\w+.-]{100}))""", re.X | re.A)
+# end a target only at ")" or ">", Pandoc strips Unicode spaces from it, and browsers remove
+# tabs and newlines from URLs.
+TARGET = re.compile(r"""\][(:]\s*+(?:<(?=[^<>:&\\]{0,99}[:&\\]|[\s\0-\x20A-Za-z0-9+.-]{100})
+    |(?!<)(?=[^ <>:&\\]{0,99}[:&\\]|[\s\0-\x20A-Za-z0-9+.-]{100}))""", re.X)
 TARGET_TEXT = {False: re.compile(r"[^ <>]{0,100}"),  # up to a space
                True: re.compile(r"[^<>]{0,100}")}  # in <...>, up to the ">"
-FRAGMENT = re.compile(r"\][(:][\t\n\f\r ]*+<?#")  # a target made a fragment
+FRAGMENT = re.compile(r"\][(:]\s*+<?#")  # a target made a fragment
 # Delimiters of code spans, fenced code and maths.
 DELIMITER = re.compile(r"""^[ ]{0,3}(?P<fence>`{3,}|~{3,})|\\[\\$`]|(?P<ticks>`+)
     |(?P<maths>\$\$?|\\[(\[]|\\[)\]]|\\(?:begin|end)\{[^{}\n]{1,40}\})""", re.M | re.X)
 CLOSER = {"$": "$", "$$": "$$", "\\(": "\\)", "\\[": "\\]"}
+# Quarto reads "#| key: value" lines at the top of a code cell, with the comment characters
+# of any language, as options, and expands shortcodes in code, streams and plain text.
+CELL_OPTION = re.compile(r"[^\w\s|\"'`]{1,3}[^\S\n]*\|")  # "#|", "//|", "--|"... on line 1
+SHORTCODE = re.compile(r"\{\{(?=[<%])")
+# Quarto puts streams, text/plain, errors, HTML and LaTeX in fences of ``` that are longer
+# only than the backticks that start each list item, so a line of them inside can end one.
+FENCE_END = re.compile(r"(?:^|(?<=\r))([ \t]*)(`{3,})", re.M)
+# Markdown extensions of Pandoc (which Quarto reads) and of MyST, which Notes do not use. A
+# "\" escapes the character after it in both; each neutralisation is safe in code and maths.
+PREFIX = r"(?:[^\S\n]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[^\S\n])))*[^\S\n]*"  # quote and list marks
+YAML_OPENER = re.compile(rf"({PREFIX})---([^\S\n]*)")  # opens front matter if no text is above
+BLANK = re.compile(PREFIX)
+FENCE = re.compile(rf"{PREFIX}(?:`{{3,}}|~{{3,}})")  # a "{" after it: attributes or a directive
+COLONS = re.compile(rf"({PREFIX}):{{3}}")  # a Pandoc fenced div or a MyST directive
+EXTENSIONS = [
+    # Pandoc attributes: on images, links, spans, code, headings and link definitions, after
+    # whitespace, "]", ")", "`" or an escaped "\\"
+    (re.compile(r"(?<!\\)(?:(?<![^\s\])`])|(?=\\\\))((?:\\\\)*+)(?=\{\s*+(?:[#.][^\W\d_]"
+                r"|-(?=[\s}])|=[\w-]|[^\W\d_][\w:.-]*+\s*=))"), r"\1\\"),
+    # MyST roles: "{" and anything but "}" before "}`". Each match runs from text start or
+    # a "}" to the next "}", so that the time is linear.
+    (re.compile(r"(?:(?<![^}])|(?<=}`))[^}]++}`"),
+     lambda found: re.sub(r"(?<!\\){(?!})", r"\\{", found.group())),
+    (SHORTCODE, r"{{\\"),
+    # TeX commands that make links, write CSS or load code in MathJax and KaTeX; "\ " is a space
+    (re.compile(r"(?<!\\)((?:\\\\)*+)\\(?=(?:href|url|style|class|cssId|data|bbox|require"
+                r"|mmlToken)(?![A-Za-z]))"), r"\1\\ "),
+    (re.compile(r"(?<![A-Za-z0-9])(?:java|vb|live)script(?=:)", re.I), r"\g<0>\\"),  # bare URL
+]
 MARKUP = re.compile(r"""<(/?[A-Za-z][^\t\n\f\r />]*)|[\t\n\f\r /"']([A-Za-z][\w:.-]*)\s*=""")
 
 
@@ -139,8 +195,9 @@ class Change:
 
 
 def _browser_url(url):
-    """A URL, its character references decoded, as a browser reads its scheme."""
-    return re.sub("[\t\n\r]", "", url).lstrip(SPACE_AND_CONTROLS)
+    """A URL, its character references decoded, as a browser (or a renderer that strips
+    Unicode spaces from it) reads its scheme. A "\\" goes too, which is safe: no scheme has one."""
+    return re.sub(r"^[\s\x00-\x20]+", "", re.sub(r"[\t\n\r\\]", "", url))
 
 
 def _safe_url(url, image=False):
@@ -223,8 +280,10 @@ def _harmless(text, start, closers, valued):
     """Whether the "<" at start opens nothing, however it is read. As raw HTML, its tag runs
     to the next ">" with no quoted value; its name has a character that no element name has,
     so it is no CommonMark tag either; it is no autolink; and no attribute whose name is
-    letters, digits and hyphens has a value."""
-    if not ODD_NAME.match(text, start + 1):
+    letters, digits and hyphens has a value. Nor is it "<" and a scheme that is not allowed,
+    which Pandoc reads as a link however the rest of it is written."""
+    scheme = LINK_SCHEME.match(text, start + 1)
+    if not ODD_NAME.match(text, start + 1) or scheme and not _safe_url(scheme.group()):
         return False
     position = bisect.bisect_left(closers, start)
     stop = closers[position] if position < len(closers) else len(text)
@@ -292,13 +351,38 @@ def _openers(text, literal):
     return "".join(pieces) + text[done:]
 
 
+def _extensions(text):
+    """Neutralise the markdown extensions of Pandoc and MyST: a "---" that would open front
+    matter becomes "***", which is also a rule; a "{" in a fence line becomes "&#123;"; a
+    ":::" fence gets a "\\" before it; and EXTENSIONS."""
+    lines = text.split("\n")
+    for number, line in enumerate(lines):
+        after = lines[number + 1] if number + 1 < len(lines) else "x"
+        if ((found := YAML_OPENER.fullmatch(line)) and not BLANK.fullmatch(after)
+                and (number == 0 or BLANK.fullmatch(lines[number - 1]))):
+            lines[number] = f"{found[1]}***{found[2]}"
+        elif found := FENCE.match(line):
+            lines[number] = found.group() + line[found.end():].replace("{", "&#123;")
+        elif found := COLONS.match(line):
+            lines[number] = f"{found[1]}\\{line[found.end(1):]}"
+    text = "\n".join(lines)
+    for pattern, replacement in EXTENSIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _clean_text(kind, text, where):
-    """Sanitise text of a kind: html, markdown or literal (TeX or raw text, all as maths)."""
+    """Sanitise text of a kind: html, markdown, literal (TeX or raw text, all as maths) or
+    plain (shown as text, where Quarto still expands shortcodes)."""
     for _ in range(MAX_PASSES):
         if kind == "html":  # with link targets as in markdown, which some renderers wrap it in
-            new = _targets(CLEANER.clean(text))
+            new = _ticks(SHORTCODE.sub("{&#123;", _targets(CLEANER.clean(text))))  # and {{<
+        elif kind == "plain":  # shown as code
+            new = _ticks(SHORTCODE.sub(r"{{\\", text))
+        elif kind == "literal":
+            new = _ticks(_openers(_targets(_extensions(text)), True))
         else:
-            new = _openers(_targets(text), kind == "literal")
+            new = _openers(_targets(_extensions(text)), False)
         if new == text:
             return text
         text = new
@@ -314,7 +398,8 @@ def _describe(before, after):
     gone = sorted(markup(before) - markup(after))
     if len(FRAGMENT.findall(after)) > len(FRAGMENT.findall(before)):
         gone.append("an unsafe link target")
-    return "removed or neutralised " + ", ".join(gone) if gone else "markup rewritten by nh3"
+    return "removed or neutralised " + ", ".join(gone) if gone else \
+        "markup or markdown extension syntax rewritten"
 
 
 def _join(value):
@@ -329,16 +414,16 @@ def _like(old, new):
 def _sanitise_bundle(bundle, cell, output, changes):
     kept = {}
     for mime, value in bundle.items():
-        text, why = _join(value), None
+        why = None
         if "javascript" in mime or "ecmascript" in mime:
             why = "removed: script"
         elif mime == "image/svg+xml":
             why = "removed: SVG can carry script"
-        elif mime not in MIME_TYPES:
+        elif mime not in MIME_TYPES:  # before reading the value, which can be any JSON
             why = "removed: not an allowed output type"
-        elif mime in IMAGE_TYPES and not BASE64.fullmatch(text):
-            why = "removed: not base64 image data"
-        elif mime in KINDS and (new := _clean_text(KINDS[mime], text, f"cell {cell}")) != text:
+        elif mime in IMAGE_TYPES:
+            why = None if _base64(value) else "removed: not base64 image data"
+        elif (new := _clean_text(KINDS[mime], text := _join(value), f"cell {cell}")) != text:
             why = f"sanitised: {_describe(text, new)}" if new.strip() else "removed: nothing left"
             value = _like(value, new)
         if why:
@@ -348,9 +433,65 @@ def _sanitise_bundle(bundle, cell, output, changes):
     return kept
 
 
+def _base64(value):
+    """Whether an image is base64 data, which Quarto decodes (or fails to render)."""
+    try:
+        base64.b64decode(re.sub(r"\s", "", _join(value)), validate=True)
+    except ValueError:
+        return False
+    return True
+
+
+def _plain(value):
+    """Whether a metadata value is one that no renderer reads as syntax."""
+    if isinstance(value, dict):
+        return all(_plain(key) and _plain(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_plain(item) for item in value)
+    return value is None or isinstance(value, (bool, int, float)) or (
+        isinstance(value, str) and bool(PLAIN.fullmatch(value)))
+
+
+def _ticks(value):
+    """value, a string or list of them, with each run of three or more backticks that starts
+    a line spaced out, so that it cannot end the ``` fence that Quarto puts the text in."""
+    if isinstance(value, list):
+        return [_ticks(item) for item in value]
+    return FENCE_END.sub(lambda found: found[1] + " ".join(found[2]), value)
+
+
+def _keep(metadata, allowed, cell, output, why, changes):
+    """metadata with only the keys that allowed(key, value) accepts; the others are reported."""
+    kept = {key: value for key, value in metadata.items() if allowed(key, value)}
+    changes += [Change(cell, output, f"metadata.{key}", why) for key in metadata if key not in kept]
+    return kept
+
+
+def _cell_metadata(cell_type):
+    def allowed(key, value):
+        if key in ("raw_mimetype", "format"):
+            return cell_type == "raw" and isinstance(value, str) and value.lower() in RAW_FORMATS
+        return key in CELL_METADATA and _plain(value)
+    return allowed
+
+
+def _output_metadata(data):
+    def allowed(key, value):  # Quarto writes an image's metadata into its img tag
+        return _plain(value) if "/" not in key else key in data and isinstance(value, dict) and all(
+            isinstance(item, (bool, int, float)) for item in value.values())
+    return allowed
+
+
 def _sanitise_cell(cell, index, changes):
-    cell, metadata = dict(cell), cell["metadata"]
+    cell, kind = dict(cell), "markdown"
+    if cell["cell_type"] == "raw":
+        # Quarto reads a raw cell as markdown unless raw_mimetype makes it HTML (or LaTeX)
+        kind = "html" if cell["metadata"].get("raw_mimetype") == "text/html" else "literal"
+    cell["metadata"] = _keep(cell["metadata"], _cell_metadata(cell["cell_type"]), index, None,
+                             "removed: not an allowed cell metadata key or value", changes)
     if cell["cell_type"] == "code":
+        if CELL_OPTION.match(source := _join(cell["source"])) or SHORTCODE.search(source):
+            raise Rejected(f"cell {index}: a Quarto cell option (#|) or shortcode in code")
         outputs = []
         for number, output in enumerate(cell["outputs"]):
             if "data" in output:  # display_data and execute_result
@@ -358,22 +499,22 @@ def _sanitise_cell(cell, index, changes):
                 if not data:
                     changes.append(Change(index, number, "output", "removed: nothing left"))
                     continue
-                gone = output["data"].keys() - data.keys()
-                output = {**output, "data": data, "metadata": {
-                    key: value for key, value in output["metadata"].items() if key not in gone}}
+                output = {**output, "data": data, "metadata": _keep(
+                    output["metadata"], _output_metadata(data), index, number,
+                    "removed: not allowed output metadata", changes)}
+            elif output["output_type"] == "stream" and output["name"] not in STREAMS:
+                changes.append(Change(index, number, "output", "removed: not stdout or stderr"))
+                continue  # Quarto writes the name into an attribute
+            elif output["output_type"] == "stream" and (
+                    new := _clean_text("plain", text := _join(output["text"]), "")) != text:
+                changes.append(Change(index, number, "text", f"sanitised: {_describe(text, new)}"))
+                output = {**output, "text": _like(output["text"], new)}
+            elif output["output_type"] == "error" and output != (new := {**output, **{
+                    key: _ticks(output[key]) for key in ("ename", "evalue", "traceback")}}):
+                changes.append(Change(index, number, "error", "sanitised: a fence end spaced out"))
+                output = new
             outputs.append(output)
         return {**cell, "outputs": outputs}
-    kind = "markdown"
-    if cell["cell_type"] == "raw":
-        formats = [metadata[key] for key in ("raw_mimetype", "format") if key in metadata]
-        kind = "html" if any(f"{value}".lower() in ("text/html", "html") for value in formats) \
-            else "literal"
-        for key in ("raw_mimetype", "format"):
-            if key in metadata and f"{metadata[key]}".lower() not in RAW_FORMATS:
-                metadata = {name: value for name, value in metadata.items() if name != key}
-                changes.append(Change(index, None, f"metadata.{key}",
-                                      "removed: not an allowed raw cell format"))
-        cell["metadata"] = metadata
     source = _join(cell["source"])
     if (new := _clean_text(kind, source, f"cell {index}")) != source:
         changes.append(Change(index, None, "source", f"sanitised: {_describe(source, new)}"))
@@ -381,11 +522,11 @@ def _sanitise_cell(cell, index, changes):
     if "attachments" in cell:
         attachments = {}
         for name, bundle in cell["attachments"].items():
-            kept = {mime: value for mime, value in bundle.items()
-                    if mime in IMAGE_TYPES and BASE64.fullmatch(_join(value))}
+            kept = {mime: value for mime, value in bundle.items() if mime in IMAGE_TYPES
+                    and ATTACHMENT_NAME.fullmatch(name) and _base64(value)}
             for mime in sorted(bundle.keys() - kept.keys()):
-                changes.append(Change(index, None, "attachments",
-                                      f"removed {name} ({mime}): not a PNG, JPEG or GIF image"))
+                changes.append(Change(index, None, "attachments", f"removed {name} ({mime}): "
+                                      "not a base64 PNG, JPEG or GIF image with a plain file name"))
             if kept:
                 attachments[name] = kept
         cell["attachments"] = attachments
@@ -398,10 +539,13 @@ def sanitise(nb):
     nb is not changed; the copy may share unchanged parts with it. Raise Rejected if the
     notebook cannot be sanitised.
     """
-    changes, metadata = [], nb["metadata"]
-    if "widgets" in metadata:
-        metadata = {key: value for key, value in metadata.items() if key != "widgets"}
-        changes.append(Change(None, None, "metadata.widgets", "removed: widget state"))
+    for key, name in [("kernelspec", "name"), ("kernelspec", "language"),
+                      ("language_info", "name")]:  # Quarto writes them into code fences
+        if not LANGUAGE.fullmatch(f"{nb['metadata'].get(key, {}).get(name, '')}"):
+            raise Rejected(f"metadata.{key}.{name}: not a plain language or kernel name")
+    changes = []
+    metadata = _keep(nb["metadata"], lambda key, value: key in NOTEBOOK_METADATA and _plain(
+        value), None, None, "removed: not an allowed notebook metadata key or value", changes)
     cells = [_sanitise_cell(cell, index, changes) for index, cell in enumerate(nb["cells"])]
     return {**nb, "metadata": metadata, "cells": cells}, changes
 
