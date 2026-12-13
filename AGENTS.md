@@ -7,19 +7,28 @@ changing the schema or the layout.
 
 ## Layout
 
-- `notebooks/<slug>/`: one folder per notebook, holding `meta.yml` and
+- `notebooks/<slug>/`: one folder per notebook, holding only `meta.yml` and
   `notebook.ipynb`.
 - `schema/meta.schema.json`: the JSON schema (draft 2020-12) that every `meta.yml`
   passes. Its descriptions explain each field.
 - `topics.yml`: the fixed topic list. A notebook's `topics` are slugs from it.
+- `src/notes_tools/`: the checks; `validate.py` is the `notes-validate` command.
 - `tests/`: the pytest tests.
+- `.github/workflows/checks.yml`: runs the tests and `notes-validate` on every pull
+  request and on main, with no secrets.
 
-## Tests
+## Tests and checks
 
 ```sh
-python -m pip install --group test   # pip 25.1 or later
+python -m pip install -e . --group test   # pip 25.1 or later
 python -m pytest
+notes-validate notebooks                  # or one folder: notes-validate notebooks/<slug>
 ```
+
+`notes-validate` prints one line per problem and exits non-zero if there is any. With
+`--published FILE`, the folders named in FILE, one slug per line, must also have
+`published`, `updated` and `discussion`; the workflow names every folder on main, or on
+the base branch of a pull request.
 
 ## Rules
 

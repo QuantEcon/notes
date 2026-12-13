@@ -1,12 +1,29 @@
-# The repository is not an installable package; this file holds tool settings
-# and the test dependencies. Install them with `python -m pip install --group test`
+# The checks in src/notes_tools, their dependencies, the test dependencies and tool
+# settings. Install them with `python -m pip install -e . --group test`
 # (pip 25.1 or later).
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "notes-tools"
+version = "0"
+description = "Checks for the notebook folders of QuantEcon Notes."
+requires-python = ">=3.13"
+dependencies = [
+    "jsonschema>=4.18",
+    "nbformat>=5.10",
+    "packaging>=26.3",  # packaging.licenses and its SPDX list; 26.3 fixed WITH checks
+    "pyyaml>=6",
+]
+
+[project.scripts]
+notes-validate = "notes_tools.validate:main"
 
 [dependency-groups]
 test = [
-    "jsonschema>=4.18",
     "pytest>=8",
-    "pyyaml>=6",
 ]
 
 [tool.pytest.ini_options]

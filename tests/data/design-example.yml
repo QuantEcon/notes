@@ -3,7 +3,8 @@
 # concrete values: source.ref (3f2c9e1... in the design) and legacy.id (5c3f...).
 #
 # The design's example uses the topic dynamic-programming, which is not in topics.yml.
-# This fixture tests the schema only, and the schema does not check topic membership.
+# The schema does not check topic membership; the validation script does, and rejects
+# this example on that topic alone.
 slug: mccall-search-model          # immutable
 title: Job search with the McCall model
 authors:

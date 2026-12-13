@@ -1,0 +1,411 @@
+"""The validation script: a passing and at least one failing case for each rule.
+
+Each failing case asserts the set of rules that fail, so that it fails for the stated
+reason and no other.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from notes_tools.validate import MAX_NOTEBOOK_BYTES as LIMIT
+from notes_tools.validate import Problem, check, load_meta, main
+
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = (ROOT / "tests" / "data" / "design-example.yml").read_text(encoding="utf-8")
+SLUG = "mccall-search-model"
+# The design's example, published, with a topic from topics.yml for dynamic-programming.
+VALID = EXAMPLE.replace("[labour, dynamic-programming]", "[labour, computational]")
+# A new submission: the example without the fields written at publication.
+NEW = re.sub(r"^(published|updated|discussion):.*\n", "", VALID, flags=re.M)
+MISSING = object()  # a file the folder does not have
+
+
+def edit(text, pattern, replacement):
+    """Replace the one line of text that matches pattern."""
+    text, count = re.subn(pattern, replacement, text, flags=re.M)
+    assert count == 1, pattern
+    return text
+
+
+def notebook(source="print('hello')", minor=5):
+    cell = {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": []}
+    cell |= {"source": source, "id": "cell-1"} if minor >= 5 else {"source": source}
+    return {"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": minor}
+
+
+def encode(nb, **options):
+    return json.dumps(nb, **options).encode("utf-8")
+
+
+@pytest.fixture
+def root(tmp_path):
+    """A repository with the real schema and topic list, and no notebooks yet."""
+    (tmp_path / "schema").mkdir()
+    shutil.copy(ROOT / "schema" / "meta.schema.json", tmp_path / "schema")
+    shutil.copy(ROOT / "topics.yml", tmp_path)
+    return tmp_path
+
+
+def add(root, name=SLUG, meta=None, nb=None):
+    """Add notebooks/<name>/: by default a valid new submission, with its own notebook."""
+    folder = root / "notebooks" / name
+    folder.mkdir(parents=True)
+    if meta is None:
+        meta = edit(NEW, r"^slug:.*$", f"slug: {name}")
+    if meta is not MISSING:
+        (folder / "meta.yml").write_text(meta, encoding="utf-8")
+    if nb is None:
+        nb = encode(notebook(f"print({name!r})"))
+    if nb is not MISSING:
+        (folder / "notebook.ipynb").write_bytes(nb)
+    return folder
+
+
+def rules(root, only=None, published=()):
+    problems, _ = check(root, only, frozenset(published))
+    return {problem.rule for problem in problems}
+
+
+# A valid folder
+
+
+@pytest.mark.parametrize("meta, published", [(VALID, {SLUG}), (NEW, ())], ids=["published", "new"])
+def test_valid_folder_passes(root, meta, published):
+    add(root, meta=meta)
+    assert check(root, published=published) == ([], 1)
+
+
+def test_design_example_fails_only_on_its_topic(root):
+    add(root, meta=EXAMPLE)
+    message = "topics[1]: 'dynamic-programming' is not in topics.yml"
+    expected = [Problem("topics", f"notebooks/{SLUG}/meta.yml", message)]
+    assert check(root, published={SLUG}) == (expected, 1)
+
+
+# Folder: exactly meta.yml and notebook.ipynb, both regular files
+
+
+@pytest.mark.parametrize("missing", ["meta", "nb"])
+def test_missing_file_fails(root, missing):
+    add(root, **{missing: MISSING})
+    assert rules(root) == {"folder"}
+
+
+@pytest.mark.parametrize("extra", ["data.csv", ".ipynb_checkpoints/notebook-checkpoint.ipynb"])
+def test_other_file_in_folder_fails(root, extra):
+    path = add(root) / extra
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("x", encoding="utf-8")
+    assert rules(root) == {"folder"}
+
+
+def test_linked_notebook_fails(root, tmp_path):
+    folder = add(root, nb=MISSING)
+    (tmp_path / "elsewhere.ipynb").write_bytes(encode(notebook()))
+    (folder / "notebook.ipynb").symlink_to(tmp_path / "elsewhere.ipynb")
+    assert rules(root) == {"folder"}
+
+
+def test_file_beside_folders_fails(root):
+    add(root)
+    (root / "notebooks" / "README.md").write_text("x", encoding="utf-8")
+    assert rules(root) == {"folder"}
+
+
+# Loading meta.yml: plain scalars are typed by the YAML 1.2 core schema
+
+
+def test_loader_types_only_null_booleans_and_numbers():
+    text = "a: 2027-02-01\nb: on\nc: yes\nd: 0123\ne: 1_000\nf: 1:30\n"
+    text += "g: true\nh: 42\ni: 0x1F\nj: 1.5\nk: ~\n"
+    assert load_meta(text) == {
+        **{"a": "2027-02-01", "b": "on", "c": "yes", "d": 123, "e": "1_000", "f": "1:30"},
+        **{"g": True, "h": 42, "i": 31, "j": 1.5, "k": None},
+    }
+
+
+def test_github_on_stays_a_string(root):
+    add(root, meta=edit(VALID, r"^    github:.*$", "    github: on"))
+    assert check(root) == ([], 1)
+
+
+DIGITS_ID = "123456789012345678901234"
+DIGITS_REF = "1234567890123456789012345678901234567890"
+BARE = [
+    ("2024", r"^slug:.*$", "slug: {}", "2024"),
+    (SLUG, r"^  id:.*$", "  id: {}", DIGITS_ID),
+    (SLUG, r"^  ref:.*$", "  ref: {}", DIGITS_REF),
+]
+BARE_TRUE = (SLUG, r"^title:.*$", "title: {}", "true")
+
+
+@pytest.mark.parametrize("name, pattern, line, value", [*BARE, BARE_TRUE])
+def test_bare_number_or_boolean_for_a_string_fails(root, name, pattern, line, value):
+    add(root, name, meta=edit(VALID, pattern, line.format(value)))
+    problems, _ = check(root)
+    assert {problem.rule for problem in problems} == {"schema"}
+    assert all("put it in quotes" in problem.message for problem in problems)
+
+
+@pytest.mark.parametrize("name, pattern, line, value", BARE)
+def test_quoted_number_for_a_string_passes(root, name, pattern, line, value):
+    add(root, name, meta=edit(VALID, pattern, line.format(f'"{value}"')))
+    assert check(root) == ([], 1)
+
+
+@pytest.mark.parametrize("meta", ["slug: [unclosed\n", VALID + "level: graduate\n", "a: 1\n---\n"])
+def test_invalid_yaml_fails(root, meta):
+    add(root, meta=meta)
+    assert rules(root) == {"yaml"}
+
+
+# Schema, with dates checked as calendar dates
+
+
+def test_missing_field_fails(root):
+    add(root, meta=edit(NEW, r"^title:.*\n", ""))
+    assert rules(root) == {"schema"}
+
+
+@pytest.mark.parametrize("date", ["2027-02-30", "2027-02-29", "2027-04-31"])
+def test_impossible_date_fails(root, date):
+    add(root, meta=VALID.replace("2027-02-01", date))
+    problems, _ = check(root)
+    assert [problem.message for problem in problems] == [
+        f"published: '{date}' is not a 'date'",
+        f"updated: '{date}' is not a 'date'",
+    ]
+
+
+def test_leap_day_passes(root):
+    add(root, meta=VALID.replace("2027-02-01", "2028-02-29"))
+    assert check(root) == ([], 1)
+
+
+# Slug and folder name
+
+
+def test_slug_other_than_folder_name_fails(root):
+    add(root, "job-search", meta=NEW)
+    assert rules(root) == {"slug"}
+
+
+# Topics
+
+
+def test_unknown_topic_fails(root):
+    add(root, meta=edit(NEW, r"^topics:.*$", "topics: [labour, growth]"))
+    assert rules(root) == {"topics"}
+
+
+# Licence: the SPDX grammar and identifiers; not-stated as the schema says
+
+
+# mit: identifiers match without regard to case. not-stated: the example has a legacy id.
+@pytest.mark.parametrize("licence", [
+    "MIT", "mit", "(MIT OR Apache-2.0) AND CC-BY-4.0", "GPL-2.0+", "LicenseRef-author-terms",
+    "GPL-2.0-or-later WITH Classpath-exception-2.0", "not-stated",
+])  # fmt: skip
+def test_spdx_licence_passes(root, licence):
+    add(root, meta=edit(VALID, r"^license:.*$", f"license: {licence}"))
+    assert check(root) == ([], 1)
+
+
+@pytest.mark.parametrize("licence", [
+    "(MIT", "MIT)", "((MIT OR Apache-2.0) AND CC-BY-4.0",  # unbalanced
+    "(MIT AND Apache-2.0) WITH Classpath-exception-2.0",  # WITH after a compound
+    "MIT WITH Apache-2.0",  # WITH followed by a licence
+    "Classpath-exception-2.0",  # an exception alone
+    "CC-BY-4.0 AND MIT-ish",  # not on the SPDX licence list
+    "LicenseRef-terms+", "DocumentRef-x:LicenseRef-y",  # no other SPDX document to refer to
+])  # fmt: skip
+def test_invalid_spdx_licence_fails(root, licence):
+    add(root, meta=edit(NEW, r"^license:.*$", f"license: {licence}"))
+    assert rules(root) == {"license"}
+
+
+def test_not_stated_without_legacy_id_fails(root):
+    meta = re.sub(r"^legacy:.*\n.*\n", "", NEW, flags=re.M)
+    add(root, meta=edit(meta, r"^license:.*$", "license: not-stated"))
+    assert rules(root) == {"schema"}
+
+
+# Published notebooks: published, updated and discussion are required
+
+
+def test_published_notebook_without_publication_fields_fails(root):
+    add(root, meta=NEW)
+    problems, _ = check(root, published={SLUG})
+    assert [(problem.rule, problem.message.split(":")[0]) for problem in problems] == [
+        ("published", "published"), ("published", "updated"), ("published", "discussion"),
+    ]  # fmt: skip
+
+
+# Size: at most 10 MB, that is 10,000,000 bytes
+
+
+@pytest.mark.parametrize("size, rule", [(LIMIT, set()), (LIMIT + 1, {"size"})])
+def test_notebook_size(root, size, rule):
+    data = encode(notebook())
+    add(root, nb=data + b" " * (size - len(data)))  # white space after JSON is valid
+    assert rules(root) == rule
+
+
+# Notebook format: strict JSON and a valid nbformat 4 notebook
+
+
+def changed(change):
+    nb = notebook()
+    change(nb)
+    return encode(nb)
+
+
+# Each is valid but for the one thing named.
+EMPTY = b'{"cells": [], "metadata": {%s}, "nbformat": 4, "nbformat_minor": 4}'
+INVALID_NOTEBOOKS = {
+    "text": b"print('hello')",
+    "utf-16": b"\xff\xfe{}",
+    "nan": EMPTY % b'"x": NaN',
+    "duplicate-key": EMPTY % b'"x": 1, "x": 2',
+    "array": b"[]",
+    "nbformat-3": changed(lambda nb: nb.update(nbformat=3)),
+    "nbformat-4.9": changed(lambda nb: nb.update(nbformat_minor=9)),
+    "no-cells": changed(lambda nb: nb.pop("cells")),
+    "cell-type": changed(lambda nb: nb["cells"][0].update(cell_type="script")),
+    "no-cell-id": changed(lambda nb: nb["cells"][0].pop("id")),  # required from 4.5
+    "duplicate-cell-id": changed(lambda nb: nb["cells"].append(dict(nb["cells"][0]))),
+}
+
+
+@pytest.mark.parametrize("data", INVALID_NOTEBOOKS.values(), ids=INVALID_NOTEBOOKS.keys())
+def test_invalid_notebook_fails(root, data):
+    add(root, nb=data)
+    assert rules(root) == {"format"}
+
+
+def test_nbformat_4_4_without_cell_ids_passes(root):
+    add(root, nb=encode(notebook(minor=4)))
+    assert check(root) == ([], 1)
+
+
+def test_notebook_code_is_never_run(root, tmp_path):
+    marker = tmp_path / "ran"
+    add(root, nb=encode(notebook(f"open({str(marker)!r}, 'w').close()")))
+    assert check(root) == ([], 1)
+    assert not marker.exists()
+
+
+# Slug uniqueness across notebooks/, ignoring case
+
+
+def test_slug_used_by_two_folders_fails(root):
+    add(root, "job-search")
+    add(root, "job-search-2", meta=edit(NEW, r"^slug:.*$", "slug: job-search"))
+    problems, _ = check(root)
+    assert {problem.rule for problem in problems} == {"slug", "unique"}
+    unique = [problem.path for problem in problems if problem.rule == "unique"]
+    assert unique == ["notebooks/job-search", "notebooks/job-search-2"]
+
+
+@pytest.mark.parametrize("name, meta", [
+    ("Job-Search", MISSING),  # folder names that differ only in case
+    ("job-search-2", edit(NEW, r"^slug:.*$", "slug: Job-Search")),  # slugs that do
+])  # fmt: skip
+def test_slugs_that_differ_only_in_case_fail(root, name, meta):
+    add(root, "job-search")
+    if (root / "notebooks" / name).exists():
+        pytest.skip("the file system ignores case")
+    add(root, name, meta=meta)
+    problems, _ = check(root)
+    unique = {problem.path for problem in problems if problem.rule == "unique"}
+    assert unique == {"notebooks/job-search", f"notebooks/{name}"}
+
+
+def test_one_folder_is_checked_against_the_others(root):
+    add(root, "job-search")
+    add(root, "job-search-2", meta=edit(NEW, r"^slug:.*$", "slug: job-search"))
+    problems, checked = check(root, only="job-search")
+    where = "notebooks/job-search"
+    assert checked == 1
+    assert [(problem.rule, problem.path) for problem in problems] == [("unique", where)]
+
+
+# Duplicates: the SHA-256 of the bytes of notebook.ipynb
+
+
+def test_same_notebook_in_two_folders_fails(root):
+    add(root, "job-search", nb=encode(notebook()))
+    add(root, "job-search-2", nb=encode(notebook()))
+    problems, _ = check(root)
+    assert [(problem.rule, problem.path) for problem in problems] == [
+        ("duplicate", "notebooks/job-search/notebook.ipynb"),
+        ("duplicate", "notebooks/job-search-2/notebook.ipynb"),
+    ]
+
+
+def test_same_notebook_saved_differently_passes(root):
+    add(root, "job-search", nb=encode(notebook()))
+    add(root, "job-search-2", nb=encode(notebook(), indent=1))
+    assert check(root) == ([], 2)
+
+
+# The command
+
+NO_NOTEBOOKS = "No notebooks in notebooks/: nothing to check.\n"
+
+
+def test_command_with_no_notebooks_succeeds(root, capsys):
+    assert main([str(root / "notebooks")]) == 0
+    assert capsys.readouterr().out == NO_NOTEBOOKS
+
+
+def test_command_prints_each_problem(root, capsys):
+    add(root, meta=EXAMPLE)
+    add(root, "job-search", meta=NEW)
+    assert main([str(root / "notebooks")]) == 1
+    also = "the slug 'mccall-search-model', ignoring case, is also used by notebooks/"
+    assert capsys.readouterr().out.splitlines() == [
+        "notebooks/job-search/meta.yml: slug: 'mccall-search-model' is not the folder name "
+        "'job-search'",
+        f"notebooks/{SLUG}/meta.yml: topics[1]: 'dynamic-programming' is not in topics.yml",
+        f"notebooks/job-search: {also}{SLUG}",
+        f"notebooks/{SLUG}: {also}job-search",
+        "4 problem(s) found.",
+    ]
+
+
+def test_command_checks_one_folder(root, capsys):
+    add(root)
+    assert main([str(root / "notebooks" / SLUG)]) == 0
+    assert capsys.readouterr().out == "1 notebook folder(s) checked: no problems.\n"
+
+
+def test_command_reads_published_slugs(root, capsys, tmp_path):
+    add(root)
+    (tmp_path / "published.txt").write_text(f"{SLUG}\n", encoding="utf-8")
+    assert main([str(root / "notebooks"), "--published", str(tmp_path / "published.txt")]) == 1
+    assert "meta.yml: discussion: missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("path", [".", "schema", "notebooks/no-such-folder"])
+def test_command_rejects_other_paths(root, path):
+    with pytest.raises(SystemExit) as raised:
+        main([str(root / path)])
+    assert raised.value.code == 2
+
+
+def test_command_runs_as_a_module(root):
+    command = [sys.executable, "-m", "notes_tools.validate", str(root / "notebooks")]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stdout) == (0, NO_NOTEBOOKS)
+
+
+def test_messages_escape_control_characters():
+    problem = Problem("folder", "notebooks/a\n::error::b", "c\x1b")
+    assert str(problem) == "notebooks/a\\n::error::b: c\\x1b"

@@ -1,0 +1,353 @@
+"""Check notebook folders: ``notes-validate notebooks`` or ``notes-validate notebooks/<slug>``.
+
+A folder notebooks/<slug>/ holds exactly meta.yml and notebook.ipynb, both regular files.
+meta.yml passes schema/meta.schema.json, its slug is the folder name, its topics are in
+topics.yml and its licence is an SPDX expression. notebook.ipynb is at most 10 MB and a
+valid nbformat 4 notebook. Across notebooks/, no two folders share a slug, ignoring case,
+or the SHA-256 of their notebook.ipynb.
+
+Both files are read as data. A notebook is parsed as JSON and checked against the
+nbformat schema; its code is never executed, imported or evaluated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from itertools import islice
+from pathlib import Path
+
+import nbformat.v4
+import yaml
+from jsonschema import Draft202012Validator
+from nbformat.validator import iter_validate
+from packaging.licenses import InvalidLicenseExpression, canonicalize_license_expression
+
+FILES = ("meta.yml", "notebook.ipynb")
+SCHEMA = Path("schema", "meta.schema.json")
+TOPICS = Path("topics.yml")
+MAX_NOTEBOOK_BYTES = 10_000_000  # 10 MB in SI units (design, section 4.3)
+PUBLICATION_FIELDS = ("published", "updated", "discussion")
+MAX_FORMAT_ERRORS = 10  # reported per notebook
+SCALARS = (bool, int, float)  # the types YAML 1.2 gives a bare value other than null
+
+
+class MetaLoader(yaml.SafeLoader):
+    """PyYAML's safe loader, typing plain scalars by the YAML 1.2 core schema.
+
+    PyYAML follows YAML 1.1, which reads 2027-02-01 as a date, on and yes as true and
+    0123 as an octal number. Here only null, true, false and numbers are typed, as in
+    YAML 1.2 readers; everything else, dates included, stays a string. A duplicate key
+    is an error, not a silent overwrite.
+    """
+
+    yaml_implicit_resolvers: dict = {}
+
+    def construct_yaml_int(self, node):
+        value = self.construct_scalar(node)
+        if value[:2] in ("0o", "0x"):
+            return int(value[2:], 8 if value[1] == "o" else 16)
+        return int(value)
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) < len(node.value):
+            seen = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"duplicate key {key!r}", key_node.start_mark
+                    )
+                seen.add(key)
+        return mapping
+
+
+MetaLoader.add_constructor("tag:yaml.org,2002:int", MetaLoader.construct_yaml_int)
+# The YAML 1.2 core schema (YAML 1.2.2, section 10.3.2). int comes before float, as there.
+for _tag, _pattern, _first in [
+    ("null", r"~|null|Null|NULL|", ["~", "n", "N", ""]),
+    ("bool", r"true|True|TRUE|false|False|FALSE", list("tTfF")),
+    ("int", r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+", list("-+0123456789")),
+    ("float", r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+     r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)", list("-+.0123456789")),
+]:
+    _regexp = re.compile(f"^(?:{_pattern})$")
+    MetaLoader.add_implicit_resolver(f"tag:yaml.org,2002:{_tag}", _regexp, _first)
+
+
+def load_meta(text):
+    """Load the text of a meta.yml."""
+    return yaml.load(text, Loader=MetaLoader)
+
+
+@dataclass(frozen=True)
+class Problem:
+    rule: str  # such as folder, schema, license, format or duplicate
+    path: str  # relative to the repository, such as notebooks/<slug>/meta.yml
+    message: str  # starts with the field, if there is one
+
+    def __str__(self):
+        # Escape control characters, so that a value cannot start a line of its own.
+        text = f"{self.path}: {self.message}"
+        return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def _regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def _short(text, limit=300):
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _field(path, message):
+    """Prefix message with the field at path, such as authors[0].github."""
+    field = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in path)
+    return _short(f"{field.lstrip('.')}: {message}" if field else message)
+
+
+def _check_contents(folder, where):
+    problems = []
+    for entry in sorted(folder.iterdir()):
+        if entry.name not in FILES:
+            message = "not allowed: a notebook folder holds only meta.yml and notebook.ipynb"
+            problems.append(Problem("folder", f"{where}/{entry.name}", message))
+    for name in FILES:
+        path = folder / name
+        if not path.exists() and not path.is_symlink():
+            problems.append(Problem("folder", f"{where}/{name}", "missing"))
+        elif not _regular(path):
+            problems.append(Problem("folder", f"{where}/{name}", "not a regular file"))
+    return problems
+
+
+def _load_meta_file(path, where):
+    """Return (meta, problems); meta is None when the file cannot be loaded."""
+    if not _regular(path):
+        return None, []
+    try:
+        return load_meta(path.read_bytes().decode("utf-8")), []
+    except UnicodeDecodeError as error:
+        message = f"not UTF-8 text: {error.reason} at byte {error.start}"
+    except yaml.MarkedYAMLError as error:
+        mark = error.problem_mark
+        at = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
+        text = ", ".join(part for part in (error.context, error.problem) if part)
+        message = f"not valid YAML: {text}{at}"
+    except (yaml.YAMLError, ValueError, RecursionError) as error:
+        message = f"not valid YAML: {' '.join(str(error).split())}"
+    return None, [Problem("yaml", where, _short(message))]
+
+
+def _schema_message(error):
+    message, expected = error.message, error.validator_value
+    expected = expected if isinstance(expected, list) else [expected]
+    if error.validator == "type" and "string" in expected and type(error.instance) in SCALARS:
+        kind = "true or false" if isinstance(error.instance, bool) else "a number"
+        message += f"; YAML reads the bare value as {kind}: put it in quotes"
+    return _field(error.absolute_path, message)
+
+
+def _check_meta(meta, name, where, rules, published):
+    validator, topics = rules
+    # Each not: {pattern: ...} in the schema guards a string. A value of another type
+    # matches no pattern, so fails the not, and its type error already reports it.
+    problems = [
+        Problem("schema", where, _schema_message(error))
+        for error in validator.iter_errors(meta)
+        if error.validator != "not" or isinstance(error.instance, str)
+    ]
+    if not isinstance(meta, dict):
+        return problems
+    slug = meta.get("slug")
+    if isinstance(slug, str) and slug != name:
+        problems.append(Problem("slug", where, f"slug: {slug!r} is not the folder name {name!r}"))
+    for index, topic in enumerate(meta["topics"] if isinstance(meta.get("topics"), list) else []):
+        if isinstance(topic, str) and topic not in topics:
+            message = f"topics[{index}]: {topic!r} is not in topics.yml"
+            problems.append(Problem("topics", where, message))
+    licence = meta.get("license")
+    if isinstance(licence, str) and licence != "not-stated":  # the schema checks not-stated
+        try:
+            canonicalize_license_expression(licence)
+        except InvalidLicenseExpression as error:
+            message = f"license: {error}; identifiers come from the SPDX list, or LicenseRef-…"
+            problems.append(Problem("license", where, _short(message)))
+    for field in PUBLICATION_FIELDS if name in published else ():
+        if field not in meta:
+            message = f"{field}: missing; a published notebook has {', '.join(PUBLICATION_FIELDS)}"
+            problems.append(Problem("published", where, message))
+    return problems
+
+
+def _no_duplicate_keys(pairs):
+    for key, count in Counter(key for key, _ in pairs).items():
+        if count > 1:
+            raise ValueError(f"duplicate key {key!r}")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _check_format(data, where):
+    def problem(message):
+        return Problem("format", where, message)
+
+    try:
+        text = data.decode("utf-8")
+        nb = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+    except UnicodeDecodeError as error:
+        return [problem(f"not UTF-8 text: {error.reason} at byte {error.start}")]
+    except json.JSONDecodeError as error:
+        return [problem(f"not valid JSON: {error.msg} (line {error.lineno}, column {error.colno})")]
+    except (ValueError, RecursionError) as error:
+        return [problem(f"not valid JSON: {error}")]
+    if not isinstance(nb, dict):
+        return [problem("not a notebook: the top level is not a JSON object")]
+    # The nbformat 4 schema requires nbformat: 4. A minor version newer than the schemas
+    # nbformat knows would be checked against a relaxed schema, so it is refused.
+    minor, known = nb.get("nbformat_minor"), nbformat.v4.nbformat_minor
+    if type(minor) is not int or not 0 <= minor <= known:
+        return [problem(f"nbformat_minor: {minor!r}; the known versions are 4.0 to 4.{known}")]
+    errors = list(islice(iter_validate(nb, version=4, version_minor=minor), MAX_FORMAT_ERRORS + 1))
+    problems = [
+        problem(_field(getattr(error, "absolute_path", ()), getattr(error, "message", str(error))))
+        for error in errors[:MAX_FORMAT_ERRORS]
+    ]
+    if len(errors) > MAX_FORMAT_ERRORS:
+        problems.append(problem(f"more nbformat errors after the first {MAX_FORMAT_ERRORS}"))
+    if not errors and minor >= 5:
+        ids = Counter(cell["id"] for cell in nb["cells"])
+        for cell_id in sorted(cell_id for cell_id, count in ids.items() if count > 1):
+            problems.append(problem(f"cells: the cell id {cell_id!r} is used more than once"))
+    return problems
+
+
+def _check_notebook(path, where):
+    if not _regular(path):
+        return []
+    size = path.stat().st_size
+    if size > MAX_NOTEBOOK_BYTES:
+        message = f"{size:,} bytes; the limit is {MAX_NOTEBOOK_BYTES:,} bytes (10 MB)"
+        return [Problem("size", where, message)]
+    return _check_format(path.read_bytes(), where)
+
+
+def _digest(path):
+    if not _regular(path):
+        return None
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _check_across(seen, only):
+    """Slugs, ignoring case, and notebook hashes that two folders share."""
+    owners, hashes, problems = defaultdict(set), defaultdict(set), []
+    for name, slug, digest in seen:
+        owners[name.casefold()].add(name)
+        if isinstance(slug, str):
+            owners[slug.casefold()].add(name)
+        if digest:
+            hashes[digest].add(name)
+    for key, names in sorted(owners.items()):
+        for name in sorted(names) if len(names) > 1 else ():
+            if only in (None, name):
+                others = ", ".join(f"notebooks/{other}" for other in sorted(names - {name}))
+                message = f"the slug {key!r}, ignoring case, is also used by {others}"
+                problems.append(Problem("unique", f"notebooks/{name}", message))
+    for digest, names in sorted(hashes.items()):
+        for name in sorted(names) if len(names) > 1 else ():
+            if only in (None, name):
+                others = ", ".join(f"notebooks/{n}/notebook.ipynb" for n in sorted(names - {name}))
+                message = f"the same file (SHA-256 {digest[:12]}…) as {others}"
+                problems.append(Problem("duplicate", f"notebooks/{name}/notebook.ipynb", message))
+    return problems
+
+
+def load_rules(root):
+    """The schema validator, with date formats checked, and the topic slugs."""
+    schema = json.loads((root / SCHEMA).read_text(encoding="utf-8"))
+    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    topics = load_meta((root / TOPICS).read_text(encoding="utf-8"))["topics"]
+    return validator, {topic["slug"] for topic in topics}
+
+
+def check(root, only=None, published=frozenset()):
+    """Check the folders in root/notebooks, or only the folder named only.
+
+    published holds the names of folders that must have published, updated and
+    discussion. Return (problems, number of folders checked).
+    """
+    rules = load_rules(root)
+    notebooks = root / "notebooks"
+    problems, seen, checked = [], [], 0
+    for entry in sorted(notebooks.iterdir()) if notebooks.is_dir() else []:
+        where = f"notebooks/{entry.name}"
+        if entry.is_symlink() or not entry.is_dir():
+            if only in (None, entry.name):
+                message = "not a folder: notebooks/ holds only notebook folders"
+                problems.append(Problem("folder", where, message))
+            continue
+        meta, meta_problems = _load_meta_file(entry / "meta.yml", f"{where}/meta.yml")
+        slug = meta.get("slug") if isinstance(meta, dict) else None
+        seen.append((entry.name, slug, _digest(entry / "notebook.ipynb")))
+        if only not in (None, entry.name):
+            continue
+        checked += 1
+        problems += _check_contents(entry, where) + meta_problems
+        if _regular(entry / "meta.yml") and not meta_problems:
+            problems += _check_meta(meta, entry.name, f"{where}/meta.yml", rules, published)
+        problems += _check_notebook(entry / "notebook.ipynb", f"{where}/notebook.ipynb")
+    return problems + _check_across(seen, only), checked
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="notes-validate",
+        description="Check notebook folders. Exit status: 0 no problems, 1 problems, 2 misuse.",
+    )
+    parser.add_argument("path", help="notebooks, to check every folder, or notebooks/<slug>")
+    parser.add_argument("--published", metavar="FILE", help="a file of published slugs, one per "
+                        "line, whose folders must have published, updated and discussion")
+    args = parser.parse_args(argv)
+
+    path = Path(os.path.abspath(args.path))
+    if path.name == "notebooks" and (path.parent / SCHEMA).is_file():
+        root, only = path.parent, None
+    elif path.parent.name == "notebooks" and (path.parent.parent / SCHEMA).is_file():
+        root, only = path.parent.parent, path.name
+        if not path.exists() and not path.is_symlink():
+            parser.error(f"{args.path}: no such folder")
+    else:
+        parser.error(f"{args.path}: not a notebooks folder beside {SCHEMA}, or a folder in one")
+    published = frozenset()
+    if args.published:
+        try:
+            text = Path(args.published).read_text(encoding="utf-8")
+        except OSError as error:
+            parser.error(f"--published: {error}")
+        published = frozenset(line.strip() for line in text.splitlines() if line.strip())
+
+    problems, checked = check(root, only, published)
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(f"{len(problems)} problem(s) found.")
+    elif checked:
+        print(f"{checked} notebook folder(s) checked: no problems.")
+    else:
+        print("No notebooks in notebooks/: nothing to check.")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
