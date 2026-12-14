@@ -14,7 +14,7 @@ requires-python = ">=3.13"
 dependencies = [
     "jsonschema>=4.18",
     "nbformat>=5.10",
-    "nh3>=0.3.8",  # the HTML sanitiser (ammonia); the version the sanitiser was tested with
+    "nh3>=0.3.8,<0.4",  # the HTML sanitiser (ammonia); the sanitiser relies on its output
     "packaging>=26.3",  # packaging.licenses and its SPDX list; 26.3 fixed WITH checks
     "pyyaml>=6",
 ]

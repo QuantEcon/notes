@@ -3,8 +3,9 @@ notebook is unchanged, sanitising is idempotent and the report lists every chang
 
 Results are checked by scan, which is written apart from the sanitiser and shares none of
 its rules: it parses HTML with Python's HTML parser and looks for script vectors, CSS that
-loads anything, control characters, fields not stored as nbformat writes them, and links to
-attachments that the cell does not have (nbconvert stops at those).
+loads anything, control characters, fields not stored as nbformat writes them, links to
+attachments that the cell does not have (nbconvert stops at those), and, in markdown,
+attribute values with line breaks (a CommonMark HTML block can end at one).
 
 tests/hostile/render holds notebooks that only a renderer's own syntax makes dangerous
 (Pandoc attributes, Quarto shortcodes and code fences, MyST roles, MathJax \\href). The
@@ -26,7 +27,7 @@ from pathlib import Path
 import nbformat
 import pytest
 
-from notes_tools.sanitise import Rejected, main, sanitise, sanitise_file
+from notes_tools.sanitise import Rejected, dumps, main, sanitise, sanitise_file
 from notes_tools.validate import load_notebook
 
 TESTS = Path(__file__).resolve().parent
@@ -43,6 +44,7 @@ INDEX = {
     "data-html-url": "data:text/html links, and an SVG data URL as an img src",
     "empty-attachment": "a cell attachment with no data",
     "form": "a form, an input and a button with formaction",
+    "html-block-split": "attribute values with line breaks, which end CommonMark HTML blocks",
     "iframe-srcdoc": "an iframe with srcdoc in an output, and an iframe in markdown",
     "image-not-base64": "PNG outputs and a PNG attachment that are not base64 data",
     "javascript-link-html": "javascript: and vbscript: links in HTML",
@@ -57,6 +59,7 @@ INDEX = {
     "obfuscated-whitespace": "a tab, newline or control in javascript:, and / or newlines in tags",
     "onerror-img": "<img onerror> in markdown and in an output",
     "onload-svg-body": "onload on svg and body in markdown, and on SVG in an output",
+    "padded-link": "javascript: links after more than 100 characters of character references",
     "plotly": "a Plotly output, with its script in text/html",
     "raw-html": "a raw cell marked text/html, with script and onerror",
     "raw-rst": "a raw cell in reStructuredText with a raw html directive",
@@ -128,7 +131,7 @@ class Tags(HTMLParser):
 
     def __init__(self, text):
         super().__init__(convert_charrefs=True)
-        self.found, self.sources, self.style = [], [], False
+        self.found, self.attributes, self.style = [], [], False
         self.feed(text)
         self.close()
 
@@ -143,7 +146,7 @@ class Tags(HTMLParser):
                 self.found.append(f"{name}={value}")
             if value and name == "style" and unsafe_css(value):
                 self.found.append(f"style={value}")
-            self.sources += [value] if value and name == "src" else []
+        self.attributes += attrs
 
     handle_startendtag = handle_starttag
 
@@ -170,10 +173,17 @@ def scan_text(text):
 def dangling(text, names):
     """Link targets and img src in text, read as markdown or HTML, naming an attachment that
     is not in names."""
-    targets = re.findall(r"\][(:]\s*<?([^\s<>]*)", text) + Tags(text).sources
+    targets = re.findall(r"\][(:]\s*<?([^\s<>]*)", text)
+    targets += [value for name, value in Tags(text).attributes if name == "src" and value]
     targets = [re.sub("[\t\n\r\\\\]", "", html.unescape(url)).lstrip(SPACES) for url in targets]
     return [f"link to {url}" for url in targets if url[:11].lower() == "attachment:"
             and url[11:].split(")")[0] not in names]
+
+
+def split_values(text):
+    """Attribute values in text with line breaks: a CommonMark HTML block can end at one."""
+    return [f"{name}= split by a line break" for name, value in Tags(text).attributes
+            if value and re.search("[\r\n]", value)]
 
 
 def controls(text):
@@ -193,6 +203,8 @@ def scan(nb):
     found = ["metadata.widgets"] if "widgets" in nb["metadata"] else []
     for cell in nb["cells"]:
         names = set(cell.get("attachments", {}))
+        if cell["cell_type"] != "code" and cell["metadata"].get("raw_mimetype") != "text/html":
+            found += split_values(join(cell["source"]))
         texts = [] if cell["cell_type"] == "code" else [(join(cell["source"]), names)]
         found += not_lines(cell["source"])
         for name, bundle in cell.get("attachments", {}).items():
@@ -214,6 +226,7 @@ def scan(nb):
                 else:
                     found += controls(join(value)) + not_lines(value)
                     texts += [] if mime == "text/plain" else [(join(value), set())]
+                    found += split_values(join(value)) if mime == "text/markdown" else []
         found += [vector for text, names in texts for vector in scan_text(text) + dangling(
             text, names)]
     return found
@@ -296,6 +309,26 @@ def test_hostile_notebook_is_neutralised(name):
     assert main([str(TESTS / "hostile" / f"{name}.ipynb")]) == 1  # the check fails
 
 
+def test_neutralised_notebooks_render_safely_with_nbconvert():
+    """Rendered by nbconvert and read by html5lib as a browser reads it, the cells of each
+    neutralised notebook have no script vector. Skipped if either is not installed."""
+    exporter = pytest.importorskip("nbconvert").HTMLExporter()
+    parse = pytest.importorskip("html5lib").parse
+    found = []
+    for name in NEUTRALISED:
+        nb = nbformat.reads(dumps(sanitise(load(name))[0]), as_version=4)
+        page, _ = exporter.from_notebook_node(nb)
+        for element in parse(page, namespaceHTMLElements=False).find(".//main").iter():
+            tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
+            found += [f"{name}: <{tag}>"] if tag in BAD_TAGS or tag == "style" and unsafe_css(
+                element.text or "") else []
+            found += [f"{name}: {tag} {key}={value}" for key, value in element.attrib.items()
+                      if re.fullmatch("on[a-z]+", key) or key in BAD_ATTRIBUTES
+                      or key in URL_ATTRIBUTES and unsafe_url(value)
+                      or key == "style" and unsafe_css(value)]
+    assert found == []
+
+
 @pytest.mark.parametrize("name", sorted(REJECTED))
 def test_hostile_notebook_is_rejected(name):
     clean, problems = sanitise_file(TESTS / "hostile" / f"{name}.ipynb")
@@ -332,6 +365,8 @@ def test_clean_notebook_is_unchanged(tmp_path, capsys):
     # A "<" that might open a tag gets a space in code: in an HTML block it is not code.
     ("`cd notebooks/<slug>`", "`cd notebooks/< slug>`"),
     ("<td colspan=2>", '<td colspan="2">'),  # rewritten by nh3
+    ("<https://example.org/watch?v=a> and <https://example.org/onclick=alert(1)>",
+     "<https://example.org/watch?v=a> and "),  # "/onclick=" would be an attribute
     ("<img src=x onerror=alert(1)>", '<img src="x">'),
     ("[a](javascript:alert(1)) and <script>", "[a](#javascript:alert(1)) and "),
     # Plain links to attachments that the cell keeps stay; other attachment links do not.
@@ -400,7 +435,8 @@ def test_random_markup_is_neutralised():
 
 @pytest.mark.parametrize("pattern", ["<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ", "](",
                                      "<img src=x onerror=alert(1)>", "](&#9;", "<<b>", "---\n#\n",
-                                     "\x1b[", "<style>", '<img a="<img src="attachment:'])
+                                     "\x1b[", "<style>", '<img a="<img src="attachment:',
+                                     "<div>", "<details>", "<ol><li>", "<div><noscript></div>"])
 def test_large_hostile_text_is_sanitised_in_time(pattern):
     nb = notebook(pattern * (300_000 // len(pattern)))
     start = time.perf_counter()

@@ -23,7 +23,8 @@ links, code fences) is the render-time pass. The rules are allowlists:
   http, https or mailto autolink, or nothing however it is read (see _harmless). Otherwise,
   outside code and maths, a tag becomes what nh3 makes of it and a comment goes; any other
   "<" gets a space after it, which no parser reads as a tag. So does one in code or maths,
-  as in a CommonMark HTML block (a line starting <div>, say) backticks make no code.
+  as in a CommonMark HTML block (a line starting <div>, say) backticks make no code. Tags
+  lose attribute values that break lines, where such a block can end (see _clean_tag).
 - In markdown and HTML, a link or image target with a scheme other than http, https,
   mailto, attachment or an image data URL gets a "#" in front, which makes it a fragment.
   Schemes are read as browsers and Pandoc read them: after removing character references,
@@ -36,11 +37,12 @@ links, code fences) is the render-time pass. The rules are allowlists:
 - Attachments keep only PNG, JPEG and GIF images, and widget state (metadata.widgets) goes.
   Other metadata, code and streams are kept: renderers show them as text.
 
-Front matter (see _front_matter), a Quarto "#|" option or shortcode in code, a text still
-changing after MAX_PASSES passes, and a file that notes-validate rejects as a notebook
-reject the notebook. Its content is never executed, imported or evaluated; no network is
-used. A clean notebook is unchanged: sanitise returns it as it was, with no changes, and
-dumps writes it as nbformat does. Sanitising twice changes nothing more than once.
+Front matter (see _front_matter), a Quarto "#|" option or shortcode in code, HTML nested
+more than MAX_DEPTH deep, a text still changing after MAX_PASSES passes, and a file that
+notes-validate rejects as a notebook reject the notebook. Its content is never executed,
+imported or evaluated; no network is used. A clean notebook is unchanged: sanitise returns
+it as it was, with no changes, and dumps writes it as nbformat does. Sanitising twice
+changes nothing more than once.
 """
 
 from __future__ import annotations
@@ -79,14 +81,21 @@ ATTRIBUTES = {
     **{tag: {"align", "class", "style"} for tag in TABLE},  # pandas writes class and style
 }
 for _tag, _names in [("table", {"border"}), ("col", {"span"}), ("colgroup", {"span"}),
-                     ("td", {"colspan", "rowspan"}), ("th", {"colspan", "rowspan", "scope"})]:
+                     ("td", {"colspan", "rowspan", "valign", "halign"}),
+                     ("th", {"colspan", "rowspan", "scope", "valign", "halign"})]:
     ATTRIBUTES[_tag] |= _names
 # CSS that could load or run anything: "(" (url(), image-set(), expression()), "@" (@import),
 # "\\" (escapes), "<" and the old script hooks.
 UNSAFE_CSS = re.compile(r"[(@\\<]|javascript:|behavior|binding|expression", re.I)
 MAX_PASSES = 5
+# nh3 takes time in the square of how deep HTML nests; real outputs nest a few levels deep.
+MAX_DEPTH = 256
 CONTROLS_REMOVED = "removed: control characters, or ANSI escapes other than colours"
 VOID = frozenset({"br", "col", "hr", "img", "wbr"})
+# For _too_deep: void elements and those whose end tags can be left out, and raw text.
+UNNESTED = frozenset("""area base br col embed hr img input link meta param source track wbr
+    caption colgroup dd dt li optgroup option p rb rp rt rtc tbody td tfoot th thead tr""".split())
+RAW_TEXT = frozenset("iframe noembed noframes noscript script style textarea title xmp".split())
 # Tags that an HTML parser drops outside a table, and the table they are cleaned in.
 CONTEXT = {
     **dict.fromkeys(["td", "th"], "<table><tbody><tr>{}</tr></tbody></table>"),
@@ -214,11 +223,13 @@ def _clean_html(text):
 
 @lru_cache(maxsize=1024)
 def _clean_tag(name, tag):
-    """The start tag that nh3 makes of tag, an allowed tag named name, or "" if none."""
+    """The start tag that nh3 makes of tag, an allowed tag named name, or "" if none, without
+    attributes whose values break lines: in markdown, a CommonMark HTML block can end at the
+    break, and the rest of the value is read as markdown, which can close it early."""
     cleaned = CLEANER.clean(CONTEXT.get(name, "{}").format(
         tag if name in VOID else f"{tag}</{name}>"))
     found = re.search(f'<{name}(?: [^\\s"\'>/=]+="[^"]*")*>', cleaned)
-    return found.group() if found else ""
+    return re.sub(r' [^\s"\'>/=]+="[^"\r\n]*[\r\n][^"]*"', "", found.group()) if found else ""
 
 
 @lru_cache(maxsize=1024)
@@ -226,8 +237,10 @@ def _unsafe_target(raw, names, form="", after=""):
     """Whether a link target or img src is not allowed. raw is its first 100 characters as
     written, after the character after them, and form the "<" or '"' before it, if any. Its
     scheme may not be allowed, or it may be an attachment link that is not plainly one to a
-    name in names: "attachment:", the name in ATTACHMENT_LINK, and the end of the target."""
-    url = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", html.unescape(raw) if "&" in raw else raw)
+    name in names: "attachment:", the name in ATTACHMENT_LINK, and the end of the target.
+    A character reference that 100 characters cut short is left out."""
+    url = re.sub(r"&[#\w]*$", "", raw) if len(raw) == 100 else raw
+    url = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", html.unescape(url) if "&" in url else url)
     url = _browser_url(url)
     if len(raw) == 100 and re.fullmatch("[A-Za-z0-9+.-]*", url) or not _safe_url(url, True):
         return True
@@ -319,8 +332,8 @@ def _opening(text, start, end, literal, index):
     tag = ""
     if found := TAG.match(text, start, end):  # complete before the next "<"
         tag, stop, name = found.group(), found.end(), NAME.match(found.group())[1]
-        if (AUTOLINK.fullmatch(tag) and re.search("[:@]", name)
-                and not re.search("[=\"']", tag) and _safe_url(tag[1:-1])):
+        if (AUTOLINK.fullmatch(tag) and re.search("[:@]", name)  # read as a tag, no attribute
+                and not re.search(r"[\"']|/[A-Za-z0-9-]+=", tag) and _safe_url(tag[1:-1])):
             return stop, None
         name = name.lower()
         if tag[1] == "/" and name in TAGS and END_TAG.fullmatch(tag):
@@ -356,9 +369,47 @@ def _openers(text, literal):
     return "".join(pieces) + text[done:]
 
 
+def _too_deep(text, foreign):
+    """Whether an HTML parser may nest text's elements more than MAX_DEPTH deep, counting
+    start tags not yet ended but not comments or elements that are void or end without an
+    end tag. Raw text elements (<script>...) hold text, or if foreign and inside SVG or
+    MathML, markup, where <![CDATA[ starts text. A rough count: _clean_text tries both."""
+    stack, position, lowered = [], 0, text.lower()
+
+    def in_foreign():
+        return foreign and ("svg" in stack or "math" in stack)
+
+    while (start := text.find("<", position)) >= 0:
+        if text.startswith("<!--", start):
+            end = COMMENT_END.search(text, start + 2)
+            position = end.end() if end else len(text)
+        elif text.startswith("<![CDATA[", start) and in_foreign():
+            position = end + 3 if (end := text.find("]]>", start)) >= 0 else len(text)
+        elif tag := TAG.match(text, start):
+            position, name = tag.end(), NAME.match(tag.group())[1].lower()
+            if tag.group()[1] == "/" and name in stack:
+                del stack[len(stack) - 1 - stack[::-1].index(name):]
+            elif tag.group()[1] != "/" and name not in UNNESTED:
+                stack.append(name)
+                if len(stack) > MAX_DEPTH:
+                    return True
+                if name in RAW_TEXT and not in_foreign() and (
+                        position := lowered.find(f"</{name}", position)) < 0:
+                    break
+        elif re.match(r"<[!?]|</[^A-Za-z]", text[start:start + 3]):  # a bogus comment
+            position = end + 1 if (end := text.find(">", start)) >= 0 else len(text)
+        elif re.match("</?[A-Za-z]", text[start:start + 3]):
+            break  # a tag with no end: the parser reads the rest as part of it
+        else:
+            position = start + 1
+    return False
+
+
 def _clean_text(kind, text, where, names=frozenset()):
     """Sanitise text of a kind: html, markdown or literal (TeX or raw text, all as maths).
     names are the attachments that it may link to."""
+    if kind == "html" and (_too_deep(text, False) or _too_deep(text, True)):
+        raise Rejected(f"{where}: HTML nested more than {MAX_DEPTH} elements deep")
     for _ in range(MAX_PASSES):
         if kind == "html":  # with link targets as in markdown, which some renderers wrap it in
             new = _targets(_clean_html(text), names)
