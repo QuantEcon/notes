@@ -16,7 +16,8 @@ changing the schema or the layout.
   `sanitise.py` the `notes-sanitise` command. Code that reads `meta.yml` uses
   `notes_tools.validate.load_meta`, not `yaml.safe_load`.
 - `tests/`: the pytest tests. `tests/hostile/` holds one hostile notebook per attack,
-  listed in `tests/test_sanitise.py`; `tests/data/clean.ipynb` must pass unchanged.
+  listed in `tests/test_sanitise.py`; those in `tests/hostile/render/` are for the
+  render-time sanitiser. `tests/data/clean.ipynb` must pass unchanged.
 - `.github/workflows/checks.yml`: runs the tests, `notes-validate` and `notes-sanitise`
   on every pull request and on main, with no secrets.
 
@@ -35,9 +36,9 @@ notes-sanitise --write OUT.ipynb notebooks/<slug>/notebook.ipynb
 `git ls-tree -z --name-only` writes them) must also have `published`, `updated` and
 `discussion`. The workflow lists every folder on `main`: for a push, in the commit pushed.
 
-`notes-sanitise` prints each script output, widget state, tag, attribute or link it would
-remove or change, and exits non-zero if there is any or if it rejects a notebook; the
-rules are in the docstring of `sanitise.py`. With `--write OUT`, it writes the sanitised
+`notes-sanitise` prints each output, widget state, tag, attribute, link or other change
+it would make, and exits non-zero if there is any or if it rejects a notebook; the rules
+are in the docstring of `sanitise.py`. With `--write OUT`, it writes the sanitised
 notebook to OUT, a new file. It never executes or imports notebook content.
 
 ## Rules
