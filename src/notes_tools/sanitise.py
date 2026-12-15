@@ -95,7 +95,14 @@ CONTROLS_REMOVED = "removed: control characters, or ANSI escapes other than colo
 VOID = frozenset({"br", "col", "hr", "img", "wbr"})
 # For _too_deep: void elements and those whose end tags can be left out, and raw text.
 UNNESTED = frozenset("""area base br col embed hr img input link meta param source track wbr
-    caption colgroup dd dt li optgroup option p rb rp rt rtc tbody td tfoot th thead tr""".split())
+    caption colgroup p tbody td tfoot th thead tr""".split())
+# Elements that end an open sibling on top of the stack, and nest otherwise, as <dd><li>,
+# <optgroup> and, outside a <ruby>, <rb> do. The ruby ones end each other only inside one.
+RUBY = frozenset({"rb", "rp", "rt", "rtc"})
+SIBLINGS = {"li": {"li"}, "dd": {"dd", "dt"}, "dt": {"dd", "dt"}, "option": {"option"},
+            **dict.fromkeys(RUBY, RUBY)}
+# Formatting elements: a parser closes one, at its end tag, without the elements above it.
+FORMATTING = frozenset("a b big code em font i nobr s small strike strong tt u".split())
 RAW_TEXT = frozenset("iframe noembed noframes noscript script style textarea title xmp".split())
 # Tags that an HTML parser drops outside a table, and the table they are cleaned in.
 CONTEXT = {
@@ -360,8 +367,10 @@ def _openers(text, literal):
 def _too_deep(text, foreign):
     """Whether an HTML parser may nest text's elements more than MAX_DEPTH deep, counting
     start tags not yet ended but not comments or elements that are void or end without an
-    end tag. Raw text elements (<script>...) hold text, or if foreign and inside SVG or
-    MathML, markup, where <![CDATA[ starts text. A rough count: _clean_text tries both."""
+    end tag. An element in SIBLINGS ends a sibling on top of the stack, and a formatting
+    element's end tag leaves the elements above it open. Raw text elements (<script>...)
+    hold text, or if foreign and inside SVG or MathML, markup, where <![CDATA[ starts text.
+    A rough count: _clean_text tries both."""
     stack, position, lowered = [], 0, text.lower()
 
     def in_foreign():
@@ -376,8 +385,15 @@ def _too_deep(text, foreign):
         elif tag := TAG.match(text, start):
             position, name = tag.end(), NAME.match(tag.group())[1].lower()
             if tag.group()[1] == "/" and name in stack:
-                del stack[len(stack) - 1 - stack[::-1].index(name):]
+                index = len(stack) - 1 - stack[::-1].index(name)
+                if name in FORMATTING and not FORMATTING.issuperset(stack[index + 1:]):
+                    del stack[index]  # <b><div></b>: the <div> stays open
+                else:
+                    del stack[index:]
             elif tag.group()[1] != "/" and name not in UNNESTED:
+                if stack and stack[-1] in SIBLINGS.get(name, ()) and (
+                        name not in RUBY or "ruby" in stack):
+                    stack.pop()  # <li><li>: the first ends
                 stack.append(name)
                 if len(stack) > MAX_DEPTH:
                     return True

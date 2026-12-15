@@ -25,6 +25,8 @@ notes-validate = "notes_tools.validate:main"
 
 [dependency-groups]
 test = [
+    "html5lib>=1.1",  # with nbconvert, for the test that renders the sanitised notebooks
+    "nbconvert>=7",
     "pytest>=8",
 ]
 

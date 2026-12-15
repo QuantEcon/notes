@@ -305,9 +305,11 @@ def test_hostile_notebook_is_neutralised(name):
 
 def test_neutralised_notebooks_render_safely_with_nbconvert():
     """Rendered by nbconvert and read by html5lib as a browser reads it, the cells of each
-    neutralised notebook have no script vector. Skipped if either is not installed."""
-    exporter = pytest.importorskip("nbconvert").HTMLExporter()
-    parse = pytest.importorskip("html5lib").parse
+    neutralised notebook have no script vector. Both are in the test dependency group."""
+    from html5lib import parse
+    from nbconvert import HTMLExporter
+
+    exporter = HTMLExporter()
     found = []
     for name in NEUTRALISED:
         nb = nbformat.reads(dumps(sanitise(load(name))[0]), as_version=4)
@@ -460,10 +462,25 @@ def test_random_markup_is_neutralised():
         assert sanitise(clean) == (clean, []), text
 
 
+# HTML that nests with no end tag, as a parser reads it, so nh3 takes quadratic time.
+NESTING = ["<dd><li>", "<rb>", "<optgroup>", "<option><optgroup>", "<b><div></b>", "<a><div></a>"]
+
+
+@pytest.mark.parametrize("pattern", NESTING)
+def test_html_nested_without_end_tags_is_rejected(pattern):
+    output = {"output_type": "display_data", "metadata": {}, "data": {"text/html": pattern * 300}}
+    nb = {"cells": [{"cell_type": "code", "id": "a", "execution_count": None, "metadata": {},
+                     "source": "x", "outputs": [output]}],
+          "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    with pytest.raises(Rejected, match="nested more than"):
+        sanitise(nb)
+
+
 @pytest.mark.parametrize("pattern", ["<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ", "](",
                                      "<img src=x onerror=alert(1)>", "](&#9;", "<<b>", "---\n#\n",
                                      "\x1b[", "<style>", '<img a="<img src="attachment:',
-                                     "<div>", "<details>", "<ol><li>", "<div><noscript></div>"])
+                                     "<div>", "<details>", "<ol><li>", "<div><noscript></div>",
+                                     *NESTING])
 def test_large_hostile_text_is_sanitised_in_time(pattern):
     nb = notebook(pattern * (300_000 // len(pattern)))
     start = time.perf_counter()
@@ -472,6 +489,15 @@ def test_large_hostile_text_is_sanitised_in_time(pattern):
     except Rejected:
         pass
     assert time.perf_counter() - start < 15
+
+
+@pytest.mark.parametrize("text", [
+    "<ul>" + "<li>a" * 1000 + "</ul>", "<dl>" + "<dt>a<dd>b" * 500 + "</dl>", "<p>a" * 1000,
+    "<ruby>" + "<rb>a<rt>b<rp>(</rp><rtc>c" * 300 + "</ruby>",
+    "<select>" + "<option>a" * 1000 + "</select>", "<b>a</b><div>b</div>" * 1000,
+])  # fmt: skip
+def test_long_html_without_end_tags_is_not_too_deep(text):
+    sanitise(notebook(text))  # not rejected
 
 
 def test_check_mode_on_folders(tmp_path, capsys):
