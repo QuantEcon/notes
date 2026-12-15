@@ -645,7 +645,11 @@ def sanitise_bounded(path, time_limit=TIME_LIMIT, memory_limit=MEMORY_LIMIT):
     if result.returncode:
         return None, [Problem("sanitise", str(path), "rejected: could not be sanitised "
                               f"(internal error, exit code {result.returncode})")]
-    clean, problems = json.loads(result.stdout)
+    try:
+        clean, problems = json.loads(result.stdout)
+    except (ValueError, RecursionError):  # such as JSON nested deeper than json can read
+        return None, [Problem("sanitise", str(path), "rejected: could not be sanitised "
+                              "(internal error, unreadable result)")]
     return clean, [Problem(*problem) for problem in problems]
 
 
@@ -655,12 +659,20 @@ def _child():
     path, seconds, memory = sys.argv[2], math.ceil(float(sys.argv[3])) + 1, int(sys.argv[4])
     try:  # Linux, as in the workflow. Elsewhere only the time limit may apply.
         import resource
-
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core file if it dies
-        resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))  # if the parent dies first
-        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-    except (ImportError, ValueError, OSError):
-        pass
+    except ImportError:
+        resource = None
+    # No core file if it dies; CPU time in case the parent dies first; then memory. Each is
+    # set on its own, within any lower hard limit already set, so one that fails cannot stop
+    # the others.
+    for name, value in (("RLIMIT_CORE", 0), ("RLIMIT_CPU", seconds), ("RLIMIT_AS", memory)):
+        try:
+            kind = getattr(resource, name)
+            hard = resource.getrlimit(kind)[1]
+            if hard != resource.RLIM_INFINITY:
+                value = min(value, hard)
+            resource.setrlimit(kind, (value, value))
+        except (AttributeError, ValueError, OSError):
+            pass
     try:
         clean, problems = sanitise_file(Path(path))
         print(json.dumps([clean, [[each.rule, each.path, each.message] for each in problems]]))

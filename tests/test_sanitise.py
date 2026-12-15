@@ -544,6 +544,26 @@ def test_memory_error_is_too_complex(tmp_path, capsys):
     assert f"rejected: {TOO_COMPLEX}" in capsys.readouterr().out
 
 
+def test_memory_limit_holds_under_a_low_cpu_hard_limit(tmp_path, capsys):
+    """A lower CPU hard limit inherited by the child must not stop the memory limit."""
+    path = write(tmp_path / "big.ipynb", html_notebook("<p>x</p>\n" * 250_000))
+    code = ("import resource, sys; resource.setrlimit(resource.RLIMIT_CPU, (10, 10)); "
+            "from notes_tools.sanitise import main; sys.exit(main(sys.argv[1:]))")
+    result = subprocess.run([sys.executable, "-c", code, str(path), "--memory-limit", "1"],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 1 and f"rejected: {TOO_COMPLEX}" in result.stdout
+
+
+def test_an_unreadable_result_is_an_internal_error(monkeypatch):
+    """A result nested deeper than json can read is a bug to report, not a traceback."""
+    done = subprocess.CompletedProcess([], 0, stdout=b"[" * 100_000)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: done)
+    clean, problems = sanitise_bounded(CLEAN)
+    assert clean is None and problems == [Problem(
+        "sanitise", str(CLEAN), "rejected: could not be sanitised (internal error, "
+        "unreadable result)")]
+
+
 def run_copy(tmp_path, old, new, *argv):
     """Run notes-sanitise from a copy of notes_tools whose sanitise.py has new for old."""
     copy = tmp_path / "copy" / "notes_tools"
