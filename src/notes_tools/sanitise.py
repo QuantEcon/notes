@@ -73,6 +73,11 @@ from notes_tools.validate import MAX_NOTEBOOK_BYTES, MAX_PROBLEMS, Problem, load
 TIME_LIMIT = 20  # seconds, for sanitise_bounded
 MEMORY_LIMIT = 1_000_000_000  # bytes of address space, for sanitise_bounded
 TOO_COMPLEX = "too complex to check: simplify or remove its largest HTML outputs"
+# sanitise_bounded's child, which imports the parent's package, and its exit code when it
+# runs out of memory.
+CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); "
+         "from notes_tools.sanitise import _child; _child()")
+OUT_OF_MEMORY = 3
 
 IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif"})
 MIME_TYPES = IMAGE_TYPES | {"text/plain", "text/latex", "text/markdown", "text/html"}
@@ -624,34 +629,43 @@ def sanitise_file(path):
 def sanitise_bounded(path, time_limit=TIME_LIMIT, memory_limit=MEMORY_LIMIT):
     """sanitise_file(path), run in a child process with time_limit seconds of wall-clock time
     and memory_limit bytes of address space (on Linux; elsewhere only the time limit applies, as
-    the memory limit cannot always be set). A notebook over either limit, or whose
-    child dies, is rejected as too complex to check. Code that sanitises a submitted notebook,
-    notes-sanitise and the ingestion step alike, calls this, not sanitise or sanitise_file,
-    so that no notebook can stall it. The result comes back as JSON."""
-    command = [sys.executable, "-P", "-c", "from notes_tools.sanitise import _child; _child()",
-               os.fspath(path), str(int(memory_limit))]
+    the memory limit cannot always be set). A notebook over either limit, or whose child is
+    killed by a signal, is rejected as too complex to check; any other failure of the child
+    as an internal error. Code that sanitises a submitted notebook, notes-sanitise and the
+    ingestion step alike, calls this, not sanitise or sanitise_file, so that no notebook can
+    stall it. The child runs this package's code, and its result comes back as JSON."""
+    command = [sys.executable, "-P", "-c", CHILD, str(Path(__file__).resolve().parents[1]),
+               os.fspath(path), str(time_limit), str(int(memory_limit))]
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, timeout=time_limit, check=False)
     except subprocess.TimeoutExpired:  # run has killed the child
         result = None
-    if result is None or result.returncode != 0:
+    if result is None or result.returncode < 0 or result.returncode == OUT_OF_MEMORY:
         return None, [Problem("sanitise", str(path), f"rejected: {TOO_COMPLEX}")]
+    if result.returncode:
+        return None, [Problem("sanitise", str(path), "rejected: could not be sanitised "
+                              f"(internal error, exit code {result.returncode})")]
     clean, problems = json.loads(result.stdout)
     return clean, [Problem(*problem) for problem in problems]
 
 
 def _child():
-    """The child process of sanitise_bounded: sys.argv holds the path and the memory limit."""
-    limit = int(sys.argv[2])
-    try:  # Linux, as in the workflow. Elsewhere only the time limit applies.
+    """The child process of sanitise_bounded: sys.argv holds the package root, the path, the
+    time limit and the memory limit."""
+    path, seconds, memory = sys.argv[2], math.ceil(float(sys.argv[3])) + 1, int(sys.argv[4])
+    try:  # Linux, as in the workflow. Elsewhere only the time limit may apply.
         import resource
 
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core file if it dies
+        resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))  # if the parent dies first
+        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     except (ImportError, ValueError, OSError):
         pass
-    clean, problems = sanitise_file(Path(sys.argv[1]))
-    print(json.dumps([clean, [[each.rule, each.path, each.message] for each in problems]]))
+    try:
+        clean, problems = sanitise_file(Path(path))
+        print(json.dumps([clean, [[each.rule, each.path, each.message] for each in problems]]))
+    except MemoryError:
+        os._exit(OUT_OF_MEMORY)
 
 
 def _print(problems):
@@ -662,10 +676,14 @@ def _print(problems):
         print(f"{problems[0].path}: and {len(problems) - MAX_PROBLEMS} more")
 
 
-def _limit(text):
-    if not 0 < (value := float(text)) < math.inf:
-        raise argparse.ArgumentTypeError(f"{text!r} is not a positive number")
-    return value
+def _limit(most):
+    """An argparse type: a number more than 0 and at most most."""
+    def limit(text):
+        if not 0 < (value := float(text)) <= most:
+            raise argparse.ArgumentTypeError(f"{text!r} is not more than 0 and at most {most:,}")
+        return value
+
+    return limit
 
 
 def main(argv=None):
@@ -678,9 +696,9 @@ def main(argv=None):
                         help="a notebook, or a folder whose *.ipynb files are checked")
     parser.add_argument("--write", metavar="OUTPUT",
                         help="write the sanitised notebook to OUTPUT, a new file")
-    parser.add_argument("--time-limit", type=_limit, default=TIME_LIMIT, metavar="SECONDS",
+    parser.add_argument("--time-limit", type=_limit(86_400), default=TIME_LIMIT, metavar="SECONDS",
                         help=f"the time each notebook may take (default {TIME_LIMIT})")
-    parser.add_argument("--memory-limit", type=_limit, default=MEMORY_LIMIT // 10**6,
+    parser.add_argument("--memory-limit", type=_limit(64_000), default=MEMORY_LIMIT // 10**6,
                         metavar="MB", help="the memory each notebook may take, in MB "
                                            f"(default {MEMORY_LIMIT // 10**6})")
     args = parser.parse_args(argv)

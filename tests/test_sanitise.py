@@ -17,6 +17,7 @@ import html
 import json
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -27,6 +28,7 @@ from pathlib import Path
 import nbformat
 import pytest
 
+import notes_tools
 from notes_tools.sanitise import (TOO_COMPLEX, Rejected, dumps, main, sanitise, sanitise_bounded,
                                   sanitise_file)
 from notes_tools.validate import Problem, load_notebook
@@ -528,11 +530,47 @@ def test_limit_options(tmp_path, capsys):
     path, output = write(tmp_path / "slow.ipynb", html_notebook(SLOW["rb"])), tmp_path / "out"
     assert main([str(path), "--write", str(output), "--time-limit", "1"]) == 1
     assert not output.exists() and TOO_COMPLEX in capsys.readouterr().out
-    for option in ("--time-limit", "--memory-limit"):
-        for value in ("0", "-1", "nan", "inf", "x"):
+    for option, too_much in [("--time-limit", "1e7"), ("--memory-limit", "1e20")]:
+        for value in ("0", "-1", "nan", "inf", "x", too_much):
             with pytest.raises(SystemExit) as raised:
                 main([str(CLEAN), option, value])
             assert raised.value.code == 2
+
+
+def test_memory_error_is_too_complex(tmp_path, capsys):
+    """Python's MemoryError, here reading 2 MB under 1 MB, as much as nh3 aborting."""
+    path = write(tmp_path / "big.ipynb", html_notebook("<p>x</p>\n" * 250_000))
+    assert main([str(path), "--memory-limit", "1"]) == 1
+    assert f"rejected: {TOO_COMPLEX}" in capsys.readouterr().out
+
+
+def run_copy(tmp_path, old, new, *argv):
+    """Run notes-sanitise from a copy of notes_tools whose sanitise.py has new for old."""
+    copy = tmp_path / "copy" / "notes_tools"
+    shutil.copytree(Path(notes_tools.__file__).parent, copy,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    source = (copy / "sanitise.py").read_text(encoding="utf-8")
+    assert old in source
+    (copy / "sanitise.py").write_text(source.replace(old, new), encoding="utf-8")
+    code = "import sys; sys.path.insert(0, sys.argv[1]); from notes_tools.sanitise import main; " \
+           "sys.exit(main(sys.argv[2:]))"
+    return subprocess.run([sys.executable, "-P", "-c", code, str(copy.parent), *argv],
+                          capture_output=True, text=True, check=False)
+
+
+def test_the_child_runs_the_parent_code(tmp_path):
+    result = run_copy(tmp_path, '"removed: script"', '"removed: script (copy)"',
+                      str(TESTS / "hostile" / "javascript-output.ipynb"))
+    assert result.returncode == 1 and "removed: script (copy)" in result.stdout
+
+
+def test_a_failing_child_is_an_internal_error(tmp_path):
+    """A child that fails otherwise, here to import its code, shows a bug, not a notebook too
+    complex."""
+    result = run_copy(tmp_path, "from notes_tools.sanitise import _child",
+                      "from notes_tools.missing import _child", str(CLEAN))
+    assert result.returncode == 1 and TOO_COMPLEX not in result.stdout
+    assert "rejected: could not be sanitised (internal error, exit code 1)" in result.stdout
 
 
 @pytest.mark.parametrize("pattern", ["<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ", "](",
