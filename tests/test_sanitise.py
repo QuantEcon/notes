@@ -27,8 +27,9 @@ from pathlib import Path
 import nbformat
 import pytest
 
-from notes_tools.sanitise import Rejected, dumps, main, sanitise, sanitise_file
-from notes_tools.validate import load_notebook
+from notes_tools.sanitise import (TOO_COMPLEX, Rejected, dumps, main, sanitise, sanitise_bounded,
+                                  sanitise_file)
+from notes_tools.validate import Problem, load_notebook
 
 TESTS = Path(__file__).resolve().parent
 CLEAN = TESTS / "data" / "clean.ipynb"
@@ -268,16 +269,16 @@ def load(name):
     return json.loads((TESTS / "hostile" / f"{name}.ipynb").read_text(encoding="utf-8"))
 
 
-def notebook(text):
-    """A notebook with text in each place where the sanitiser cleans text."""
+def notebook(text, html=True):
+    """A notebook with text in each place where the sanitiser cleans text, or each but HTML."""
     def cell(kind, **fields):
         return {"cell_type": kind, "id": kind + str(len(fields)), "metadata": {}, "source": text,
                 **fields}
 
-    data = dict.fromkeys(["text/html", "text/markdown", "text/latex", "text/plain"], text)
+    data = dict.fromkeys(["text/html"] * html + ["text/markdown", "text/latex", "text/plain"], text)
     return {"cells": [
         cell("markdown", attachments={"a.png": {"image/png": "iVBORw0KGgo="}}),
-        cell("raw"), {**cell("raw"), "metadata": {"raw_mimetype": "text/html"}},
+        cell("raw"), *[{**cell("raw"), "metadata": {"raw_mimetype": "text/html"}}] * html,
         cell("code", execution_count=1, source="x", outputs=[
             {"output_type": "display_data", "metadata": {}, "data": data},
             {"output_type": "stream", "name": "stdout", "text": text},
@@ -462,18 +463,76 @@ def test_random_markup_is_neutralised():
         assert sanitise(clean) == (clean, []), text
 
 
-# HTML that nests with no end tag, as a parser reads it, so nh3 takes quadratic time.
-NESTING = ["<dd><li>", "<rb>", "<optgroup>", "<option><optgroup>", "<b><div></b>", "<a><div></a>"]
+def html_notebook(*texts):
+    """A notebook with each of texts in a text/html output, unchanged if they are clean."""
+    outputs = [{"output_type": "display_data", "metadata": {},
+                "data": {"text/html": text.splitlines(True)}} for text in texts]
+    return {"cells": [{"cell_type": "code", "id": "a", "execution_count": None, "metadata": {},
+                       "source": ["x"], "outputs": outputs}],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
 
 
-@pytest.mark.parametrize("pattern", NESTING)
-def test_html_nested_without_end_tags_is_rejected(pattern):
-    output = {"output_type": "display_data", "metadata": {}, "data": {"text/html": pattern * 300}}
-    nb = {"cells": [{"cell_type": "code", "id": "a", "execution_count": None, "metadata": {},
-                     "source": "x", "outputs": [output]}],
-          "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+def write(path, nb):
+    path.write_text(json.dumps(nb), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("pattern", ["<div>", "<details>", "<ol><li>", "<li><ol></li>"])
+def test_html_nested_too_deep_is_rejected(pattern):
     with pytest.raises(Rejected, match="nested more than"):
-        sanitise(nb)
+        sanitise(html_notebook(pattern * 300))
+
+
+# HTML that nests in ways that the depth estimate does not count, so that nh3 takes time in
+# the square of its size or worse. In markdown it is quick.
+NESTING = ["<dd><li>", "<rb>", "<optgroup>", "<option><optgroup>", "<b><div></b>", "<a><div></a>"]
+# HTML that nh3 takes 10 s or more on, in one output: NESTING's and others. The depth estimate
+# counts only "<li><ol></li>".
+SLOW = {
+    "q-ul": "<q><ul></q>" * 27272, "li-ol": "<li><ol></li>" * 23076,
+    "form-ul": "<form><ul><ul></form>" * 14285, "ruby-rb": "<ruby><object>" + "<rb>" * 75000,
+    "div-b-title": "".join(f"<div><b title={k}></div>" for k in range(2000)),  # 49 kB
+    "dd-li": "<dd><li>" * 37500, "rb": "<rb>" * 75000, "optgroup": "<optgroup>" * 60000,
+    "option-optgroup": "<option><optgroup>" * 50000, "b-div": "<b><div></b>" * 25000,
+    "a-div": "<a><div></a>" * 25000,
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("name", SLOW)
+def test_html_too_complex_is_rejected_in_time(name, tmp_path, capsys):
+    path = write(tmp_path / "slow.ipynb", html_notebook(SLOW[name]))
+    start = time.perf_counter()
+    assert main([str(path), "--time-limit", "2"]) == 1
+    assert time.perf_counter() - start < 4  # with the child's start and end
+    assert re.search(f"rejected: ({TOO_COMPLEX}|cell 0: HTML nested more than)",
+                     capsys.readouterr().out)
+
+
+def test_html_over_the_memory_limit_is_rejected(tmp_path, capsys):
+    """A 2 MB table, which takes about 150 MB, is rejected under 100 MB rather than crashing
+    the check, and passes the default limits. The 49 kB in SLOW that takes 1 GB is rejected
+    under 300 MB."""
+    row = "    <tr>\n      <th>0</th>\n" + "      <td>1.5</td>\n" * 10 + "    </tr>\n"
+    table = write(tmp_path / "table.ipynb", html_notebook(
+        f'<table border="1" class="dataframe">\n  <tbody>\n{row * 10_000}  </tbody>\n</table>'))
+    slow = write(tmp_path / "slow.ipynb", html_notebook(SLOW["div-b-title"]))
+    for path, limit in [(table, "100"), (slow, "300")]:
+        start = time.perf_counter()
+        assert main([str(path), "--memory-limit", limit, "--time-limit", "60"]) == 1
+        assert time.perf_counter() - start < 10
+        assert f"rejected: {TOO_COMPLEX}" in capsys.readouterr().out
+    assert main([str(table)]) == 0
+
+
+def test_limit_options(tmp_path, capsys):
+    path, output = write(tmp_path / "slow.ipynb", html_notebook(SLOW["rb"])), tmp_path / "out"
+    assert main([str(path), "--write", str(output), "--time-limit", "1"]) == 1
+    assert not output.exists() and TOO_COMPLEX in capsys.readouterr().out
+    for option in ("--time-limit", "--memory-limit"):
+        for value in ("0", "-1", "nan", "inf", "x"):
+            with pytest.raises(SystemExit) as raised:
+                main([str(CLEAN), option, value])
+            assert raised.value.code == 2
 
 
 @pytest.mark.parametrize("pattern", ["<a ", '<a b="', "<!--", "`", "$", "<b>", "<x$ ", "](",
@@ -482,7 +541,9 @@ def test_html_nested_without_end_tags_is_rejected(pattern):
                                      "<div>", "<details>", "<ol><li>", "<div><noscript></div>",
                                      *NESTING])
 def test_large_hostile_text_is_sanitised_in_time(pattern):
-    nb = notebook(pattern * (300_000 // len(pattern)))
+    """Text is sanitised or rejected quickly, but HTML that nests as NESTING does, which only
+    sanitise_bounded bounds (see SLOW)."""
+    nb = notebook(pattern * (300_000 // len(pattern)), html=pattern not in NESTING)
     start = time.perf_counter()
     try:
         sanitise(nb)
@@ -491,13 +552,27 @@ def test_large_hostile_text_is_sanitised_in_time(pattern):
     assert time.perf_counter() - start < 15
 
 
-@pytest.mark.parametrize("text", [
+NOT_TOO_DEEP = [
     "<ul>" + "<li>a" * 1000 + "</ul>", "<dl>" + "<dt>a<dd>b" * 500 + "</dl>", "<p>a" * 1000,
     "<ruby>" + "<rb>a<rt>b<rp>(</rp><rtc>c" * 300 + "</ruby>",
     "<select>" + "<option>a" * 1000 + "</select>", "<b>a</b><div>b</div>" * 1000,
-])  # fmt: skip
+    "<a href=x><span>x</a>" * 300, "<ul>" + "<li><b>x" * 200, "<ul>" + "<li><div>x" * 200,
+    "<ul>" + "<li><span>x" * 200, "<select>" + "<optgroup label=a><option>x" * 200,
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("text", NOT_TOO_DEEP)
 def test_long_html_without_end_tags_is_not_too_deep(text):
     sanitise(notebook(text))  # not rejected
+
+
+def test_bounded_sanitising_is_sanitising(tmp_path):
+    """In the child process, under the default limits, HTML that the depth estimate does not
+    reject is sanitised as in this one, and its result comes back intact."""
+    nb = html_notebook(*NOT_TOO_DEEP, PANDAS, "é \0 \U0001f600")
+    clean, changes = sanitise(nb)
+    assert sanitise_bounded(write(tmp_path / "a.ipynb", nb)) == (clean, [
+        Problem("sanitise", str(tmp_path / "a.ipynb"), str(change)) for change in changes])
 
 
 def test_check_mode_on_folders(tmp_path, capsys):

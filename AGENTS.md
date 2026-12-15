@@ -14,7 +14,9 @@ changing the schema or the layout.
 - `topics.yml`: the fixed topic list. A notebook's `topics` are slugs from it.
 - `src/notes_tools/`: the checks; `validate.py` is the `notes-validate` command and
   `sanitise.py` the `notes-sanitise` command. Code that reads `meta.yml` uses
-  `notes_tools.validate.load_meta`, not `yaml.safe_load`.
+  `notes_tools.validate.load_meta`, not `yaml.safe_load`, and code that sanitises a
+  notebook, such as the ingestion step, uses `notes_tools.sanitise.sanitise_bounded`, not
+  `sanitise`, so that it has the same time and memory limits.
 - `tests/`: the pytest tests. `tests/hostile/` holds one hostile notebook per attack,
   listed in `tests/test_sanitise.py`; those in `tests/hostile/render/` are for the
   render-time sanitiser. `tests/data/clean.ipynb` must pass unchanged.
@@ -50,7 +52,10 @@ a push, in the commit pushed) and, for a pull request, the paths it changes, and
 `notes-sanitise` prints each output, widget state, tag, attribute, link or other change
 it would make, and exits non-zero if there is any or if it rejects a notebook; the rules
 are in the docstring of `sanitise.py`. With `--write OUT`, it writes the sanitised
-notebook to OUT, a new file. It never executes or imports notebook content.
+notebook to OUT, a new file. It never executes or imports notebook content. It sanitises
+each notebook in a child process limited to 20 seconds and 1 GB (`--time-limit SECONDS`,
+`--memory-limit MB`), and rejects a notebook over either limit as too complex to check:
+nh3 can take minutes and gigabytes on some HTML of 100 kB.
 
 ## Rules
 

@@ -3,7 +3,8 @@
 ``notes-sanitise PATH...`` checks notebooks, or folders searched for *.ipynb, and exits 1 if
 the sanitiser would change or reject any. ``notes-sanitise --write OUTPUT NOTEBOOK`` writes
 the sanitised notebook to OUTPUT, a new file. Each change is printed as a line: the cell,
-the output, the MIME type or field, what was removed and why.
+the output, the MIME type or field, what was removed and why. Each notebook is sanitised in
+a child process (sanitise_bounded), which --time-limit and --memory-limit bound.
 
 This ingestion pass does only what holds whichever renderer is used (QuantEcon/project-
 notes#43); escaping a renderer's own syntax (Pandoc attributes, shortcodes, MyST roles, TeX
@@ -39,9 +40,11 @@ links, code fences) is the render-time pass. The rules are allowlists:
   Other metadata, code and streams are kept: renderers show them as text.
 
 Front matter (see _front_matter), a Quarto "#|" option or shortcode in code, HTML nested
-more than MAX_DEPTH deep, a text still changing after MAX_PASSES passes, and a file that
-notes-validate rejects as a notebook reject the notebook. Its content is never executed,
-imported or evaluated; no network is used. A clean notebook is unchanged: sanitise returns
+more than MAX_DEPTH deep (a quick, rough count), a text still changing after MAX_PASSES
+passes, and a file that notes-validate rejects as a notebook reject the notebook. So does
+one that takes sanitise_bounded more than TIME_LIMIT seconds or MEMORY_LIMIT bytes: nh3 can
+take time or memory in the square of the size of some HTML, or worse. Its content is never
+executed, imported or evaluated; no network is used. A clean notebook is unchanged: sanitise returns
 it as it was, with no changes, and dumps writes it as nbformat does. Sanitising twice
 changes nothing more than once.
 """
@@ -53,8 +56,10 @@ import base64
 import bisect
 import html
 import json
+import math
 import os
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -64,6 +69,10 @@ from pathlib import Path
 import nh3
 
 from notes_tools.validate import MAX_NOTEBOOK_BYTES, MAX_PROBLEMS, Problem, load_notebook
+
+TIME_LIMIT = 20  # seconds, for sanitise_bounded
+MEMORY_LIMIT = 1_000_000_000  # bytes of address space, for sanitise_bounded
+TOO_COMPLEX = "too complex to check: simplify or remove its largest HTML outputs"
 
 IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif"})
 MIME_TYPES = IMAGE_TYPES | {"text/plain", "text/latex", "text/markdown", "text/html"}
@@ -90,19 +99,13 @@ for _tag, _names in [("table", {"border"}), ("col", {"span"}), ("colgroup", {"sp
 UNSAFE_CSS = re.compile(r"[(@\\<]|javascript:|behavior|binding|expression", re.I)
 MAX_PASSES = 5
 # nh3 takes time in the square of how deep HTML nests; real outputs nest a few levels deep.
+# _too_deep only rejects the plainest cases quickly: sanitise_bounded bounds the rest.
 MAX_DEPTH = 256
 CONTROLS_REMOVED = "removed: control characters, or ANSI escapes other than colours"
 VOID = frozenset({"br", "col", "hr", "img", "wbr"})
 # For _too_deep: void elements and those whose end tags can be left out, and raw text.
 UNNESTED = frozenset("""area base br col embed hr img input link meta param source track wbr
-    caption colgroup p tbody td tfoot th thead tr""".split())
-# Elements that end an open sibling on top of the stack, and nest otherwise, as <dd><li>,
-# <optgroup> and, outside a <ruby>, <rb> do. The ruby ones end each other only inside one.
-RUBY = frozenset({"rb", "rp", "rt", "rtc"})
-SIBLINGS = {"li": {"li"}, "dd": {"dd", "dt"}, "dt": {"dd", "dt"}, "option": {"option"},
-            **dict.fromkeys(RUBY, RUBY)}
-# Formatting elements: a parser closes one, at its end tag, without the elements above it.
-FORMATTING = frozenset("a b big code em font i nobr s small strike strong tt u".split())
+    caption colgroup dd dt li optgroup option p rb rp rt rtc tbody td tfoot th thead tr""".split())
 RAW_TEXT = frozenset("iframe noembed noframes noscript script style textarea title xmp".split())
 # Tags that an HTML parser drops outside a table, and the table they are cleaned in.
 CONTEXT = {
@@ -367,10 +370,8 @@ def _openers(text, literal):
 def _too_deep(text, foreign):
     """Whether an HTML parser may nest text's elements more than MAX_DEPTH deep, counting
     start tags not yet ended but not comments or elements that are void or end without an
-    end tag. An element in SIBLINGS ends a sibling on top of the stack, and a formatting
-    element's end tag leaves the elements above it open. Raw text elements (<script>...)
-    hold text, or if foreign and inside SVG or MathML, markup, where <![CDATA[ starts text.
-    A rough count: _clean_text tries both."""
+    end tag. Raw text elements (<script>...) hold text, or if foreign and inside SVG or
+    MathML, markup, where <![CDATA[ starts text. A rough count: _clean_text tries both."""
     stack, position, lowered = [], 0, text.lower()
 
     def in_foreign():
@@ -385,15 +386,8 @@ def _too_deep(text, foreign):
         elif tag := TAG.match(text, start):
             position, name = tag.end(), NAME.match(tag.group())[1].lower()
             if tag.group()[1] == "/" and name in stack:
-                index = len(stack) - 1 - stack[::-1].index(name)
-                if name in FORMATTING and not FORMATTING.issuperset(stack[index + 1:]):
-                    del stack[index]  # <b><div></b>: the <div> stays open
-                else:
-                    del stack[index:]
+                del stack[len(stack) - 1 - stack[::-1].index(name):]
             elif tag.group()[1] != "/" and name not in UNNESTED:
-                if stack and stack[-1] in SIBLINGS.get(name, ()) and (
-                        name not in RUBY or "ruby" in stack):
-                    stack.pop()  # <li><li>: the first ends
                 stack.append(name)
                 if len(stack) > MAX_DEPTH:
                     return True
@@ -620,9 +614,40 @@ def sanitise_file(path):
         clean, changes = sanitise(nb)
     except Rejected as error:
         return None, [problem(f"rejected: {error}")]
+    except MemoryError:  # over sanitise_bounded's limit
+        return None, [problem(f"rejected: {TOO_COMPLEX}")]
     except Exception as error:  # a backstop, such as RecursionError
         return None, [problem(f"rejected: could not be sanitised: {type(error).__name__}")]
     return clean, [problem(str(change)) for change in changes]
+
+
+def sanitise_bounded(path, time_limit=TIME_LIMIT, memory_limit=MEMORY_LIMIT):
+    """sanitise_file(path), run in a child process with time_limit seconds of wall-clock time
+    and memory_limit bytes of address space (Linux). A notebook over either limit, or whose
+    child dies, is rejected as too complex to check. Code that sanitises a submitted notebook,
+    notes-sanitise and the ingestion step alike, calls this, not sanitise or sanitise_file,
+    so that no notebook can stall it. The result comes back as JSON."""
+    command = [sys.executable, "-P", "-c", "from notes_tools.sanitise import _child; _child()",
+               os.fspath(path), str(int(memory_limit))]
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, timeout=time_limit, check=False)
+    except subprocess.TimeoutExpired:  # run has killed the child
+        result = None
+    if result is None or result.returncode != 0:
+        return None, [Problem("sanitise", str(path), f"rejected: {TOO_COMPLEX}")]
+    clean, problems = json.loads(result.stdout)
+    return clean, [Problem(*problem) for problem in problems]
+
+
+def _child():
+    """The child process of sanitise_bounded: sys.argv holds the path and the memory limit."""
+    import resource  # Unix only
+
+    limit = int(sys.argv[2])
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core file if it dies
+    clean, problems = sanitise_file(Path(sys.argv[1]))
+    print(json.dumps([clean, [[each.rule, each.path, each.message] for each in problems]]))
 
 
 def _print(problems):
@@ -631,6 +656,12 @@ def _print(problems):
         print(problem)
     if len(problems) > MAX_PROBLEMS:
         print(f"{problems[0].path}: and {len(problems) - MAX_PROBLEMS} more")
+
+
+def _limit(text):
+    if not 0 < (value := float(text)) < math.inf:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive number")
+    return value
 
 
 def main(argv=None):
@@ -643,7 +674,14 @@ def main(argv=None):
                         help="a notebook, or a folder whose *.ipynb files are checked")
     parser.add_argument("--write", metavar="OUTPUT",
                         help="write the sanitised notebook to OUTPUT, a new file")
+    parser.add_argument("--time-limit", type=_limit, default=TIME_LIMIT, metavar="SECONDS",
+                        help=f"the time each notebook may take (default {TIME_LIMIT})")
+    parser.add_argument("--memory-limit", type=_limit, default=MEMORY_LIMIT // 10**6,
+                        metavar="MB", help="the memory each notebook may take, in MB "
+                                           f"(default {MEMORY_LIMIT // 10**6})")
     args = parser.parse_args(argv)
+    bounded = partial(sanitise_bounded, time_limit=args.time_limit,
+                      memory_limit=args.memory_limit * 10**6)
     for name in args.paths:
         if not os.path.lexists(name):
             parser.error(f"{name}: no such file or folder")
@@ -653,7 +691,7 @@ def main(argv=None):
             parser.error("--write: give one notebook")
         if os.path.lexists(args.write):
             parser.error(f"--write: {args.write} already exists")
-        clean, problems = sanitise_file(Path(args.paths[0]))
+        clean, problems = bounded(Path(args.paths[0]))
         _print(problems)
         if clean is None:
             return 1
@@ -675,7 +713,7 @@ def main(argv=None):
         return 0
     failed = 0
     for path in paths:
-        problems = sanitise_file(path)[1]
+        problems = bounded(path)[1]
         _print(problems)
         failed += bool(problems)
     if failed:
