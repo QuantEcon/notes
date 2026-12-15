@@ -319,18 +319,35 @@ def test_publication_fields_are_not_checked_without_the_folders_on_main(root):
     assert check(root) == ([], 2)
 
 
-# Renaming or deleting a folder on main: only from a branch of this repository
+# Deleting a folder on main: only from a branch of this repository. A slug never changes, so
+# renaming one fails on its publication fields, from anywhere.
 
-TAKEDOWN = "notebooks/job-search: on main, and renamed or deleted here"
+TAKEDOWN = "notebooks/job-search: on main, and deleted or renamed here"
+JOB_SEARCH = ["notebooks/job-search/meta.yml", "notebooks/job-search/notebook.ipynb"]
+SAME = pytest.mark.parametrize("same_repository", [False, True], ids=["fork", "same-repository"])
 
 
-@pytest.mark.parametrize("same_repository, expected", [(False, {"removed"}), (True, set())],
-                         ids=["fork", "same-repository"])
-@pytest.mark.parametrize("on_main", [{SLUG, "job-search"}, {"job-search"}],
-                         ids=["deleted", "renamed"])  # renamed to a new folder, SLUG
-def test_folder_on_main_removed(root, same_repository, expected, on_main):
-    add(root, meta=VALID if SLUG in on_main else NEW)
-    assert rules(root, published=on_main, same_repository=same_repository) == expected
+@SAME
+def test_deleting_a_folder_on_main(root, same_repository):
+    add(root, meta=VALID)
+    found = rules(root, published={SLUG, "job-search"}, changed=JOB_SEARCH,
+                  same_repository=same_repository)
+    assert found == (set() if same_repository else {"removed"})
+
+
+@SAME
+def test_renaming_a_folder_on_main_fails(root, same_repository):
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))  # was SLUG
+    changed = [f"notebooks/{SLUG}/meta.yml", f"notebooks/{SLUG}/notebook.ipynb", *JOB_SEARCH]
+    problems, _ = check(root, published={SLUG}, changed=changed, same_repository=same_repository)
+    removed = [] if same_repository else ["removed"]
+    assert [problem.rule for problem in problems] == ["unpublished"] * 3 + removed
+
+
+def test_folder_main_gained_after_the_merge_commit_is_not_deleted(root):
+    """A re-run after main gains notebooks/other: the merge commit checked is older."""
+    add(root, "job-search")
+    assert check(root, published={"other"}, changed=JOB_SEARCH) == ([], 1)
 
 
 @pytest.mark.parametrize("option, code", [([], 1), (["--same-repository"], 0)])
