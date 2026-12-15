@@ -21,8 +21,7 @@ from notes_tools.validate import Problem, check, load_meta, main
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = (ROOT / "tests" / "data" / "design-example.yml").read_text(encoding="utf-8")
 SLUG = "mccall-search-model"
-# The design's example, published, with a topic from topics.yml for dynamic-programming.
-VALID = EXAMPLE.replace("[labour, dynamic-programming]", "[labour, computational]")
+VALID = EXAMPLE  # the design's example, published
 # A new submission: the example without the fields written at publication.
 NEW = re.sub(r"^(published|updated|discussion):.*\n", "", VALID, flags=re.M)
 MISSING = object()  # a file the folder does not have
@@ -33,6 +32,10 @@ def edit(text, pattern, replacement):
     text, count = re.subn(pattern, lambda _: replacement, text, flags=re.M)
     assert count == 1, pattern
     return text
+
+
+# The example with a topic that topics.yml does not list.
+UNKNOWN_TOPIC = edit(EXAMPLE, r"^topics:.*$", "topics: [labour, dynamic-programming]")
 
 
 def notebook(source="print('hello')", minor=5):
@@ -83,8 +86,13 @@ def test_valid_folder_passes(root, meta, published):
     assert check(root, published=published) == ([], 1)
 
 
-def test_design_example_fails_only_on_its_topic(root):
+def test_design_example_passes(root):
     add(root, meta=EXAMPLE)
+    assert check(root, published={SLUG}) == ([], 1)
+
+
+def test_topic_not_in_the_list_fails_with_its_name(root):
+    add(root, meta=UNKNOWN_TOPIC)
     message = "topics[1]: 'dynamic-programming' is not in topics.yml"
     expected = [Problem("topics", f"notebooks/{SLUG}/meta.yml", message)]
     assert check(root, published={SLUG}) == (expected, 1)
@@ -453,7 +461,7 @@ def test_command_with_no_notebooks_succeeds(root, capsys):
 
 
 def test_command_prints_each_problem(root, capsys):
-    add(root, meta=EXAMPLE)
+    add(root, meta=UNKNOWN_TOPIC)
     add(root, "job-search", meta=NEW)
     assert main([str(root / "notebooks")]) == 1
     also = "the slug 'mccall-search-model', ignoring case, is also used by notebooks/"
