@@ -442,7 +442,13 @@ def test_front_matter_is_rejected(text, rejected):
 
 @pytest.mark.parametrize(("text", "rejected"), [
     (f"An example:\n\n```yaml\n---\n{YAML}---\n```\n\nMore", False),
-    (f"~~~ {{.yaml}}\n---\n{YAML}...\n~~~", False),
+    (f"~~~ {{.yaml}}\n---\n{YAML}...\n~~~", True),  # Quarto reads only backtick fences
+    (f"~~~yaml\n---\n{YAML}---\n~~~", True),
+    (f"```yaml\n---\n{YAML}---\n````", True),  # the closing line must repeat the fence
+    (f"```yaml\n---\n{YAML}---\n ```", True),  # and its prefix
+    (f"> ```\n\n```yaml\n> ```\n---\n{YAML}---\n```", True),  # a quoted fence line
+    (f"```yaml\n---\n{YAML}---\n<!--\n```", True),  # a comment left open
+    (f"> ```yaml\n> ---\n> {YAML}> ---\n> ```", False),
     ("  ````yaml\n  ---\n  url: x\n  ---\n  ````\n", False),
     (f"```\n---\n{YAML}---\n```", True),  # no language: it could close a fence left open
     (f"```yaml\n---\n{YAML}---\n", True),  # not closed
@@ -678,6 +684,7 @@ NOTHING = "No notebook in a folder that the pull request changes: nothing to che
     ("notebooks/gone/notebook.ipynb\0", 0, NOTHING),  # a folder deleted
     ("src/notes_tools/sanitise.py\0README.md\0", 0, NOTHING),  # no notebook
     ("tests/bad/notebook.ipynb\0bad/notebook.ipynb\0notebooks\0", 0, NOTHING),  # not in notebooks/
+    ("notebooks/loose.ipynb\0", 1, "1 of 1 notebook(s) would be changed or are rejected.\n"),
     ("", 0, NOTHING),
 ])
 def test_changed_checks_only_the_folders_changed(tmp_path, monkeypatch, capsys, changed, code,
@@ -687,6 +694,7 @@ def test_changed_checks_only_the_folders_changed(tmp_path, monkeypatch, capsys, 
     for slug, source in [("bad", TESTS / "hostile" / "script-markdown.ipynb"), ("good", CLEAN)]:
         (tmp_path / "notebooks" / slug).mkdir(parents=True)
         shutil.copy(source, tmp_path / "notebooks" / slug / "notebook.ipynb")
+    shutil.copy(TESTS / "hostile" / "script-markdown.ipynb", tmp_path / "notebooks" / "loose.ipynb")
     (tmp_path / "changed").write_bytes(changed.encode("utf-8"))
     monkeypatch.chdir(tmp_path)
     assert main(["notebooks", "--changed", "changed"]) == code

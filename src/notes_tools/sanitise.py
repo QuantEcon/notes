@@ -176,9 +176,11 @@ QUOTE = re.compile(r"[ \t>]*")  # spaces and block quote marks before a line
 # The first line of a YAML mapping: "?" (an explicit key), "{", a key and a colon, or only a
 # tag or anchor, whose node follows. "- " starts a list instead.
 MAPPING = re.compile(r"""(?!-(?:\s|$))(?:[?{]|(?:[!&]\S*\s*)+$|.*?(?::(?:\s|$)|["']:))""")
-# For _examples: a line that starts with a fence, and an opening fence that names a language.
-FENCE_LINE = re.compile(r"[ \t]*(?:`{3}|~{3})")
-OPENING = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*[^\s`][^`]*")
+# For _examples: a line that starts with a fence, and an opening backtick fence that names a
+# language. Quarto finds code blocks with ^([\t >]*`{3,})[^`\n]*\n[\W\w]*?\n\1\s*$, so the
+# prefix is any tabs, spaces and quote marks, and the closing line repeats it exactly.
+FENCE_LINE = re.compile(r"[\t >]*(?:`{3}|~{3})")
+OPENING = re.compile(r"([\t >]*`{3,})[ \t]*[^\s`][^`]*")
 
 
 class Rejected(Exception):
@@ -448,7 +450,8 @@ def _yaml_block(text, examples):
         pieces.append(text[done:start])  # without the comment, as Quarto removes it
         done = end + 3
     lines = re.split(r"\r\n?|\n", "".join(pieces) + text[done:])
-    skip = _examples(lines) if examples else set()
+    # A comment still open runs on into a later cell, perhaps over the closing fence.
+    skip = _examples(lines) if examples and "<!--" not in text[done:] else set()
     lines = [line[QUOTE.match(line).end():] for line in lines]
     for number, line in enumerate(lines[:-1]):
         if number not in skip and line.strip() == "---" and lines[number + 1].strip(" \t"):
@@ -462,13 +465,14 @@ def _yaml_block(text, examples):
 
 def _examples(lines):
     """The numbers of the lines in fenced code blocks that Quarto reads as code whatever the
-    cells before leave open: the opening fence names a language (```yaml), so that it cannot
-    close a fence left open, and the next line that starts with ``` or ~~~ is its closing one."""
+    cells before leave open: the opening backtick fence names a language (```yaml), so that
+    it cannot close a fence left open, and the next fence line is its closing one, with the
+    same prefix and backticks (Quarto's rule, not CommonMark's)."""
     found, opening = set(), None  # the number of the opening line and its fence
     for number, line in enumerate(lines):
         if not FENCE_LINE.match(line):
             continue
-        if opening and re.fullmatch(f" {{0,3}}{opening[1][0]}{{{len(opening[1])},}}[ \t]*", line):
+        if opening and re.fullmatch(re.escape(opening[1]) + r"\s*", line):
             found.update(range(opening[0] + 1, number))
             opening = None
         else:
@@ -732,7 +736,7 @@ def _in_folders(path, slugs):
     """Whether path is in a folder notebooks/<slug>, wherever that is, for a slug in slugs."""
     parts = Path(os.path.abspath(path)).parts
     return any(parts[index] == "notebooks" and parts[index + 1] in slugs
-               for index in range(len(parts) - 2))
+               for index in range(len(parts) - 1))
 
 
 def main(argv=None):
