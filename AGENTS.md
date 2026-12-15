@@ -31,11 +31,13 @@ notes-validate notebooks                  # or one folder: notes-validate notebo
 `notes-validate` prints one line per problem and exits non-zero if there is any. With
 `--published FILE`, the folders listed in FILE (`notebooks/<slug>`, one per line or as
 `git ls-tree -z --name-only` writes them) must also have `published`, `updated` and
-`discussion`, other folders must not, and a listed folder that is missing fails unless
+`discussion`, and other folders must not, so renaming a published folder always fails: a
+slug never changes. A listed folder that is missing has been deleted, which fails unless
 `--same-repository` is given. With `--changed FILE` (as `git diff -z --name-only` writes
-it), a change to `notebooks/` together with anything else fails. The workflow lists every
-folder on `main` (for a push, in the commit pushed) and, for a pull request, the paths it
-changes, and passes `--same-repository` when it comes from a branch of this repository.
+it), a change to `notebooks/` together with anything else fails, and only a folder whose
+paths are listed counts as deleted. The workflow lists every folder on `main` (for a push,
+in the commit pushed) and, for a pull request, the paths it changes, and passes
+`--same-repository` when it comes from a branch of this repository.
 
 ## Rules
 

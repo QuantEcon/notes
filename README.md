@@ -26,3 +26,7 @@ notes-validate notebooks
 not, so that a new release cannot change a result without a commit. To update it, install
 without `-c` in a new virtual environment, run the tests, and replace its pins with the
 output of `python -m pip freeze --exclude-editable`. `AGENTS.md` describes the rest.
+
+A pull request from a branch of this repository, which only maintainers can push to, may
+delete a published notebook's folder, for a takedown; one from a fork may not. Renaming a
+published folder is not supported, because a slug never changes once published.

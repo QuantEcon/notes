@@ -27,7 +27,8 @@ jobs:
           fetch-depth: 2  # on a pull request, the merge commit and its first parent, the base
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.13"  # the oldest that requires-python allows
+          # The 3.13 release the pins were made with; 3.13 is the oldest requires-python allows.
+          python-version: "3.13.18"
       - name: Install
         run: python -m pip install -e . --group test -c constraints.txt
       - name: Test
@@ -48,8 +49,8 @@ jobs:
           git ls-tree -z -d --name-only "$ref" notebooks/ > "$RUNNER_TEMP/published"
       - name: Check notebooks
         # A pull request from a branch of this repository, where only maintainers can push,
-        # may rename or delete a published folder. That comes from the event, never from the
-        # pull request's branch name or content.
+        # may delete a published folder. That comes from the event, never from the pull
+        # request's branch name or content.
         env:
           EVENT: ${{ github.event_name }}
           SAME_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}

@@ -9,10 +9,11 @@ notebook.ipynb is at most 10 MB and a valid nbformat 4 notebook. Neither file ho
 surrogate. Across notebooks/, no two folders share a slug, ignoring case, or the SHA-256
 of their notebook.ipynb. The command prints at most 10 problems for each file.
 
-Given the folders on main, a folder there has published, updated and discussion, a folder
-not there has none of them, and one missing has been renamed or deleted, which only a pull
-request from a branch of this repository may do. Given the paths a pull request changes, it
-may not change notebooks/ together with anything else, such as the checks.
+Given the folders on main, a folder there has published, updated and discussion, and a
+folder not there has none of them, so a slug never changes. One missing has been deleted,
+which only a pull request from a branch of this repository may do. Given the paths a pull
+request changes, it may not change notebooks/ together with anything else, such as the
+checks, and only a folder whose paths it changes counts as deleted.
 
 Both files are read as data. A notebook is parsed as JSON and checked against the
 nbformat schema; its code is never executed, imported or evaluated.
@@ -381,9 +382,10 @@ def check(root, only=None, published=None, changed=None, same_repository=False):
     """Check the folders in root/notebooks, or only the folder named only.
 
     published, if given, holds the names of the folders on main. They must have published,
-    updated and discussion, and other folders must not. One that is missing has been renamed
-    or deleted, which is a problem unless same_repository: the pull request comes from a
-    branch of this repository. changed, if given, holds the paths a pull request changes.
+    updated and discussion, and other folders must not. One that is missing, and whose paths
+    are in changed if that is given, has been deleted, which is a problem unless
+    same_repository: the pull request comes from a branch of this repository. changed holds
+    the paths a pull request changes.
     Return (problems, number of folders checked).
     """
     rules = load_rules(root)
@@ -409,10 +411,14 @@ def check(root, only=None, published=None, changed=None, same_repository=False):
         if _regular(entry / "meta.yml") and not meta_problems:
             problems += _check_meta(meta, entry.name, f"{where}/meta.yml", rules, published)
         problems += _check_notebook(entry / "notebook.ipynb", f"{where}/notebook.ipynb")
+    # A folder on main that the pull request does not touch is missing only because main
+    # gained it after the merge commit was made.
+    touched = {path.split("/")[1] for path in changed or () if path.startswith("notebooks/")}
     for name in sorted(published or ()) if not same_repository else ():
-        if only in (None, name) and not os.path.lexists(notebooks / name):
-            message = ("on main, and renamed or deleted here: only a pull request from a branch "
-                       "of QuantEcon/notes, where only maintainers can push, may do that")
+        if (only in (None, name) and not os.path.lexists(notebooks / name)
+                and (changed is None or name in touched)):
+            message = ("on main, and deleted or renamed here: only a pull request from a branch "
+                       "of QuantEcon/notes, where only maintainers can push, may delete it")
             problems.append(Problem("removed", f"notebooks/{name}", message))
     return problems + _check_across(seen, only), checked
 
@@ -449,13 +455,13 @@ def main(argv=None):
     parser.add_argument("--published", metavar="FILE", help="a file of the folders on main, "
                         "such as notebooks/<slug>, one per line or as git ls-tree -z lists them; "
                         "they must have published, updated and discussion, other folders must "
-                        "not, and none may be renamed or deleted")
+                        "not, and none may be deleted")
     parser.add_argument("--changed", metavar="FILE", help="a file of the paths a pull request "
                         "changes, as git diff --name-only -z lists them; it may not change "
                         "notebooks/ together with anything else")
     parser.add_argument("--same-repository", action="store_true", help="the pull request comes "
                         "from a branch of this repository, where only maintainers can push: it "
-                        "may rename or delete folders on main")
+                        "may delete folders on main")
     args = parser.parse_args(argv)
 
     path = Path(os.path.abspath(args.path))
