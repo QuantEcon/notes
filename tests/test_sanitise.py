@@ -67,6 +67,7 @@ INDEX = {
     "script-markdown": "<script> in a markdown cell",
     "split-tags": "tags split by other tags: <<script>script>, <scr<b>ipt>, <im<i>g",
     "string-sources": "sources and outputs as strings and as lists not split at newlines",
+    "style-element": "a <style> that hides or covers the page, with no URL, in HTML",
     "svg-attachment": "an SVG cell attachment with onload, linked from markdown and HTML",
     "svg-foreignobject": "SVG with foreignObject in an output and in markdown",
     "svg-script-output": "an image/svg+xml output with <script>",
@@ -100,7 +101,7 @@ ALLOWED = {"text/plain", "text/html", "text/markdown", "text/latex", "image/png"
            "image/gif"}
 BAD_TAGS = set("""applet audio base body button embed foreignobject form frame frameset head
     html iframe image input link math meta noembed noframes noscript object option plaintext
-    portal script select source svg template textarea track use video xmp""".split())
+    portal script select source style svg template textarea track use video xmp""".split())
 BAD_ATTRIBUTES = {"action", "background", "formaction", "srcdoc", "xmlns"}
 URL_ATTRIBUTES = {"href", "src", "action", "formaction", "poster", "data", "xlink:href"}
 SPACES = "".join(char for char in map(chr, range(0x3001)) if char.isspace() or char <= " ")
@@ -127,16 +128,16 @@ def unsafe_css(css):
 
 
 class Tags(HTMLParser):
-    """Collect the script vectors in the start tags of HTML, and CSS that loads anything."""
+    """Collect the script vectors in the start tags of HTML, <style> elements (their CSS
+    applies to the whole page) and style attributes with CSS that loads anything."""
 
     def __init__(self, text):
         super().__init__(convert_charrefs=True)
-        self.found, self.attributes, self.style = [], [], False
+        self.found, self.attributes = [], []
         self.feed(text)
         self.close()
 
     def handle_starttag(self, tag, attrs):
-        self.style = tag == "style"
         if tag in BAD_TAGS:
             self.found.append(f"<{tag}>")
         for name, value in attrs:  # an attribute with no value can do nothing
@@ -149,13 +150,6 @@ class Tags(HTMLParser):
         self.attributes += attrs
 
     handle_startendtag = handle_starttag
-
-    def handle_endtag(self, tag):
-        self.style = False
-
-    def handle_data(self, data):
-        if self.style and unsafe_css(data):
-            self.found.append(f"<style>{data}")
 
 
 def scan_text(text):
@@ -320,8 +314,7 @@ def test_neutralised_notebooks_render_safely_with_nbconvert():
         page, _ = exporter.from_notebook_node(nb)
         for element in parse(page, namespaceHTMLElements=False).find(".//main").iter():
             tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
-            found += [f"{name}: <{tag}>"] if tag in BAD_TAGS or tag == "style" and unsafe_css(
-                element.text or "") else []
+            found += [f"{name}: <{tag}>"] if tag in BAD_TAGS else []
             found += [f"{name}: {tag} {key}={value}" for key, value in element.attrib.items()
                       if re.fullmatch("on[a-z]+", key) or key in BAD_ATTRIBUTES
                       or key in URL_ATTRIBUTES and unsafe_url(value)
@@ -354,6 +347,40 @@ def test_clean_notebook_is_unchanged(tmp_path, capsys):
     assert copy.read_bytes() == original.read_bytes()
     assert main([str(CLEAN)]) == 0
     assert capsys.readouterr().out.endswith("1 notebook(s) checked: nothing to change.\n")
+
+
+STYLE = "<style scoped>\n    .dataframe thead th {\n        text-align: right;\n    }\n</style>"
+PANDAS = f"""<div>
+{STYLE}
+<table border="1" class="dataframe">
+  <tbody>
+    <tr style="text-align: right;">
+      <th>1</th>
+    </tr>
+  </tbody>
+</table>
+</div>"""
+
+
+def test_style_element_is_removed_and_table_style_kept():
+    """A <style> element goes with its CSS, even CSS that loads nothing, from an HTML output
+    and a raw HTML cell. The style attribute that pandas writes on a table element stays."""
+    output = {"output_type": "execute_result", "execution_count": 1, "metadata": {},
+              "data": {"text/html": PANDAS.splitlines(True)}}
+    nb = {"cells": [
+        {"cell_type": "raw", "id": "a", "metadata": {"raw_mimetype": "text/html"},
+         "source": PANDAS.splitlines(True)},
+        {"cell_type": "code", "id": "b", "execution_count": 1, "metadata": {}, "source": ["df"],
+         "outputs": [output]},
+    ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    clean, changes = sanitise(nb)
+    expected = PANDAS.replace(STYLE, "")
+    assert join(clean["cells"][0]["source"]) == expected
+    assert join(clean["cells"][1]["outputs"][0]["data"]["text/html"]) == expected
+    assert [str(change) for change in changes] == [
+        "cell 0, source: sanitised: removed or neutralised <style>",
+        "cell 1, output 0, text/html: sanitised: removed or neutralised <style>"]
+    assert scan(nb) and scan(clean) == []
 
 
 @pytest.mark.parametrize(("text", "result"), [

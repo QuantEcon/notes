@@ -14,9 +14,10 @@ links, code fences) is the render-time pass. The rules are allowlists:
   removed with their metadata, and an output with nothing left goes.
 - text/html, and raw cells whose raw_mimetype is text/html, are cleaned by nh3 to TAGS and
   ATTRIBUTES, with links to http, https, mailto or relative addresses; an img src may also
-  be a PNG, JPEG or GIF data URL or an attachment. Tables may keep the class and CSS that
-  pandas writes, and HTML its <style>, if the CSS has none of UNSAFE_CSS: no url(), @import
-  or escape. HTML is kept as written if nh3 changes only "<style scoped>" to its equal.
+  be a PNG, JPEG or GIF data URL or an attachment. <style> elements go with their CSS,
+  which would apply to the whole page. Table elements may keep the class and the style
+  attributes that pandas writes, if the CSS has none of UNSAFE_CSS: no url(), @import or
+  escape.
 - Markdown (cells and text/markdown outputs), text/latex and other raw cells are changed
   only where needed. A "<" that could open a tag is kept if it opens an allowed tag that
   nh3 leaves as it is, an allowed end tag, a comment or declaration with no "<" inside, an
@@ -147,7 +148,6 @@ DELIMITER = re.compile(r"""^[ ]{0,3}(?P<fence>`{3,}|~{3,})|\\[\\$`]|(?P<ticks>`+
     |(?P<maths>\$\$?|\\[(\[]|\\[)\]]|\\(?:begin|end)\{[^{}\n]{1,40}\})""", re.M | re.X)
 CLOSER = {"$": "$", "$$": "$$", "\\(": "\\)", "\\[": "\\]"}
 MARKUP = re.compile(r"""<(/?[A-Za-z][^\t\n\f\r />]*)|[\t\n\f\r /"']([A-Za-z][\w:.-]*)\s*=""")
-STYLE = re.compile(r"<style>(.*?)</style>", re.S)
 # A control character other than tab, newline and carriage return, or an ANSI escape
 # sequence; an ANSI colour (group 1) is kept.
 CONTROL = re.compile(r"(\x1b\[[0-9;]*m)|\x1b\[[0-?]*[ -/]*[@-~]?"
@@ -206,19 +206,7 @@ def _cleaner(tags, attributes, clean_content_tags):
                        url_schemes={"http", "https", "mailto", "data", "attachment"})
 
 
-CLEANER = _cleaner(TAGS, ATTRIBUTES, {"script", "style"})
-STYLE_CLEANER = _cleaner(TAGS | {"style"}, {**ATTRIBUTES, "style": {"scoped"}}, {"script"})
-STYLES = nh3.Cleaner(tags={"style"}, attributes={}, clean_content_tags={"script"})  # only <style>
-
-
-def _clean_html(text):
-    """text cleaned by nh3, keeping <style> elements whose CSS is safe (checked as nh3 writes
-    it). text is kept if nh3 changes only "<style scoped>" to '<style scoped="">', the same
-    tag: nh3 writes that string only as a tag or inside a <style>, so both parse alike."""
-    new = STYLE_CLEANER.clean(text)
-    if any(UNSAFE_CSS.search(css) for css in STYLE.findall(STYLES.clean(new))):
-        new = CLEANER.clean(text)
-    return text if new == text.replace("<style scoped>", '<style scoped="">') else new
+CLEANER = _cleaner(TAGS, ATTRIBUTES, {"script", "style"})  # those two go with their content
 
 
 @lru_cache(maxsize=1024)
@@ -412,7 +400,7 @@ def _clean_text(kind, text, where, names=frozenset()):
         raise Rejected(f"{where}: HTML nested more than {MAX_DEPTH} elements deep")
     for _ in range(MAX_PASSES):
         if kind == "html":  # with link targets as in markdown, which some renderers wrap it in
-            new = _targets(_clean_html(text), names)
+            new = _targets(CLEANER.clean(text), names)
         else:
             new = _openers(_targets(text, names), kind == "literal")
         if new == text:
