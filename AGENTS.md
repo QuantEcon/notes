@@ -56,8 +56,9 @@ are in the docstring of `sanitise.py`. With `--changed FILE`, in the same form a
 the workflow passes it on pull requests, and checks every folder on main. With
 `--write OUT`, it writes the sanitised notebook to OUT, a new file. It never executes or
 imports notebook content. It sanitises each notebook in a child process limited to 20
-seconds and 1 GB (`--time-limit SECONDS`, `--memory-limit MB`), and rejects a notebook over either limit as too complex to check:
-nh3 can take minutes and gigabytes on some HTML of 100 kB.
+seconds and 1 GB (`--time-limit SECONDS`, `--memory-limit MB`), and rejects a notebook
+over either limit as too complex to check: nh3 can take minutes and gigabytes on some
+HTML of 100 kB.
 
 ## Rules
 
