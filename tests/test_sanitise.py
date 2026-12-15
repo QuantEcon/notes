@@ -644,6 +644,40 @@ def test_check_mode_on_folders(tmp_path, capsys):
     assert raised.value.code == 2
 
 
+NOTHING = "No notebook in a folder that the pull request changes: nothing to check.\n"
+
+
+@pytest.mark.parametrize(("changed", "code", "out"), [
+    ("notebooks/bad/notebook.ipynb\0notebooks/good/meta.yml\0", 1,
+     "1 of 2 notebook(s) would be changed or are rejected.\n"),
+    ("notebooks/good/meta.yml\0", 0, "1 notebook(s) checked: nothing to change.\n"),
+    ("notebooks/gone/notebook.ipynb\0", 0, NOTHING),  # a folder deleted
+    ("src/notes_tools/sanitise.py\0README.md\0", 0, NOTHING),  # no notebook
+    ("tests/bad/notebook.ipynb\0bad/notebook.ipynb\0notebooks\0", 0, NOTHING),  # not in notebooks/
+    ("", 0, NOTHING),
+])
+def test_changed_checks_only_the_folders_changed(tmp_path, monkeypatch, capsys, changed, code,
+                                                 out):
+    """With --changed, as on a pull request, only the notebook folders with a path in the list
+    are checked: one that changes no notebook checks nothing and passes."""
+    for slug, source in [("bad", TESTS / "hostile" / "script-markdown.ipynb"), ("good", CLEAN)]:
+        (tmp_path / "notebooks" / slug).mkdir(parents=True)
+        shutil.copy(source, tmp_path / "notebooks" / slug / "notebook.ipynb")
+    (tmp_path / "changed").write_bytes(changed.encode("utf-8"))
+    monkeypatch.chdir(tmp_path)
+    assert main(["notebooks", "--changed", "changed"]) == code
+    assert capsys.readouterr().out.endswith(out)
+    assert main(["notebooks"]) == 1  # without --changed, every folder
+
+
+def test_changed_misuse(tmp_path):
+    for argv in ([str(CLEAN), "--changed", str(tmp_path / "missing")],
+                 [str(CLEAN), "--changed", str(CLEAN), "--write", str(tmp_path / "out")]):
+        with pytest.raises(SystemExit) as raised:
+            main(argv)
+        assert raised.value.code == 2
+
+
 def test_write_mode(tmp_path, capsys):
     source, output = TESTS / "hostile" / "script-markdown.ipynb", tmp_path / "out.ipynb"
     assert main([str(source), "--write", str(output)]) == 0

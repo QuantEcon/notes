@@ -1,7 +1,8 @@
 """Sanitise notebooks so that they cannot run script in a reader's browser (design, section 7).
 
 ``notes-sanitise PATH...`` checks notebooks, or folders searched for *.ipynb, and exits 1 if
-the sanitiser would change or reject any. ``notes-sanitise --write OUTPUT NOTEBOOK`` writes
+the sanitiser would change or reject any; with --changed FILE, only those in the folders
+notebooks/<slug> that FILE lists a path in. ``notes-sanitise --write OUTPUT NOTEBOOK`` writes
 the sanitised notebook to OUTPUT, a new file. Each change is printed as a line: the cell,
 the output, the MIME type or field, what was removed and why. Each notebook is sanitised in
 a child process (sanitise_bounded), which --time-limit and --memory-limit bound.
@@ -68,7 +69,7 @@ from pathlib import Path
 
 import nh3
 
-from notes_tools.validate import MAX_NOTEBOOK_BYTES, MAX_PROBLEMS, Problem, load_notebook
+from notes_tools.validate import MAX_NOTEBOOK_BYTES, MAX_PROBLEMS, Problem, _paths, load_notebook
 
 TIME_LIMIT = 20  # seconds, for sanitise_bounded
 MEMORY_LIMIT = 1_000_000_000  # bytes of address space, for sanitise_bounded
@@ -698,6 +699,13 @@ def _limit(most):
     return limit
 
 
+def _in_folders(path, slugs):
+    """Whether path is in a folder notebooks/<slug>, wherever that is, for a slug in slugs."""
+    parts = Path(os.path.abspath(path)).parts
+    return any(parts[index] == "notebooks" and parts[index + 1] in slugs
+               for index in range(len(parts) - 2))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="notes-sanitise",
@@ -708,6 +716,10 @@ def main(argv=None):
                         help="a notebook, or a folder whose *.ipynb files are checked")
     parser.add_argument("--write", metavar="OUTPUT",
                         help="write the sanitised notebook to OUTPUT, a new file")
+    parser.add_argument("--changed", metavar="FILE", help="a file of the paths a pull request "
+                        "changes, as git diff --name-only --no-renames -z lists them; only "
+                        "notebooks in the folders notebooks/<slug> that it lists a path in are "
+                        "checked")
     parser.add_argument("--time-limit", type=_limit(86_400), default=TIME_LIMIT, metavar="SECONDS",
                         help=f"the time each notebook may take (default {TIME_LIMIT})")
     parser.add_argument("--memory-limit", type=_limit(64_000), default=MEMORY_LIMIT // 10**6,
@@ -721,6 +733,8 @@ def main(argv=None):
             parser.error(f"{name}: no such file or folder")
 
     if args.write:
+        if args.changed:
+            parser.error("--write: not with --changed")
         if len(args.paths) > 1 or os.path.isdir(args.paths[0]):
             parser.error("--write: give one notebook")
         if os.path.lexists(args.write):
@@ -742,6 +756,13 @@ def main(argv=None):
         path = Path(name)
         paths += sorted(path.rglob("*.ipynb")) if path.is_dir() and not path.is_symlink() \
             else [path]
+    if args.changed:
+        touched = {entry.split("/")[1] for entry in _paths(parser, args.changed)
+                   if entry.startswith("notebooks/")}
+        paths = [path for path in paths if _in_folders(path, touched)]
+        if not paths:
+            print("No notebook in a folder that the pull request changes: nothing to check.")
+            return 0
     if not paths:
         print(f"No notebooks in {', '.join(args.paths)}: nothing to check.")
         return 0
