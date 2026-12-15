@@ -344,6 +344,16 @@ def test_renaming_a_folder_on_main_fails(root, same_repository):
     assert [problem.rule for problem in problems] == ["unpublished"] * 3 + removed
 
 
+def test_folder_taken_down_after_the_merge_commit_is_not_unpublished(root):
+    """A re-run after a takedown on main: the older merge commit still has the folder."""
+    add(root, meta=VALID)
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))
+    add(root, "new-folder")  # the pull request's own
+    changed = ["notebooks/new-folder/meta.yml", "notebooks/new-folder/notebook.ipynb"]
+    assert check(root, published={SLUG}, changed=changed) == ([], 3)
+    assert rules(root, published={SLUG}) == {"unpublished"}  # without --changed, as before
+
+
 def test_folder_main_gained_after_the_merge_commit_is_not_deleted(root):
     """A re-run after main gains notebooks/other: the merge commit checked is older."""
     add(root, "job-search")

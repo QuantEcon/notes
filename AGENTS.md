@@ -36,12 +36,15 @@ notes-sanitise --write OUT.ipynb notebooks/<slug>/notebook.ipynb
 `notes-validate` prints one line per problem and exits non-zero if there is any. With
 `--published FILE`, the folders listed in FILE (`notebooks/<slug>`, one per line or as
 `git ls-tree -z --name-only` writes them) must also have `published`, `updated` and
-`discussion`, and other folders must not, so renaming a published folder always fails: a
-slug never changes. A listed folder that is missing has been deleted, which fails unless
-`--same-repository` is given. With `--changed FILE` (as `git diff -z --name-only` writes
-it), a change to `notebooks/` together with anything else fails, and only a folder whose
-paths are listed counts as deleted. The workflow lists every folder on `main` (for a push,
-in the commit pushed) and, for a pull request, the paths it changes, and passes
+`discussion`, and other folders must not. A listed folder that is missing has been deleted
+or renamed, which fails unless `--same-repository` is given: a fork can do neither, and a
+branch of this repository can delete a published folder. Its rename fails if the folder
+keeps its publication fields; one that strips them looks like a deletion and a new folder,
+and is left to the maintainer who reviews it. With `--changed FILE` (as
+`git diff -z --name-only --no-renames` writes it), a change to `notebooks/` together with
+anything else fails, and only folders whose paths are listed are checked for deletion and
+for publication fields before publication. The workflow lists every folder on `main` (for
+a push, in the commit pushed) and, for a pull request, the paths it changes, and passes
 `--same-repository` when it comes from a branch of this repository.
 
 `notes-sanitise` prints each output, widget state, tag, attribute, link or other change

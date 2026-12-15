@@ -10,10 +10,13 @@ surrogate. Across notebooks/, no two folders share a slug, ignoring case, or the
 of their notebook.ipynb. The command prints at most 10 problems for each file.
 
 Given the folders on main, a folder there has published, updated and discussion, and a
-folder not there has none of them, so a slug never changes. One missing has been deleted,
-which only a pull request from a branch of this repository may do. Given the paths a pull
-request changes, it may not change notebooks/ together with anything else, such as the
-checks, and only a folder whose paths it changes counts as deleted.
+folder not there has none of them. One there that is missing has been deleted or renamed,
+which a pull request from a fork may not do; one from a branch of this repository may delete
+it. Such a rename fails if the folder keeps its publication fields; one that strips them
+looks like a deletion and a new folder, and is left to the maintainer who reviews it. Given
+the paths a pull request changes, it may not change notebooks/ together with anything else,
+such as the checks, and only folders whose paths it changes are checked for deletion and
+for publication fields before publication.
 
 Both files are read as data. A notebook is parsed as JSON and checked against the
 nbformat schema; its code is never executed, imported or evaluated.
@@ -218,7 +221,7 @@ def _schema_message(error):
     return _field(error.absolute_path, message)
 
 
-def _check_meta(meta, name, where, rules, published):
+def _check_meta(meta, name, where, rules, published, touched=True):
     validator, topics = rules
     # Each not: {pattern: ...} in the schema guards a string. A value of another type
     # matches no pattern, so fails the not, and its type error already reports it.
@@ -256,7 +259,7 @@ def _check_meta(meta, name, where, rules, published):
         if name in published and field not in meta:
             message = f"{field}: missing; a published notebook has {fields}"
             problems.append(Problem("published", where, message))
-        elif name not in published and field in meta:
+        elif name not in published and field in meta and touched:
             message = f"{field}: not allowed before publication; the publish action writes {fields}"
             problems.append(Problem("unpublished", where, message))
     return problems
@@ -401,6 +404,9 @@ def check(root, only=None, published=None, changed=None, same_repository=False):
     if notebooks.is_symlink() or (notebooks.exists() and not notebooks.is_dir()):
         return guard + [Problem("folder", "notebooks", "not a folder (a file or a link)")], 0
     problems, seen, checked = guard, [], 0
+    # The folders the pull request touches. One it does not touch can differ from main only
+    # because main changed after the merge commit was made: a folder was added or taken down.
+    touched = {path.split("/")[1] for path in changed or () if path.startswith("notebooks/")}
     for entry in sorted(notebooks.iterdir()) if notebooks.is_dir() else []:
         where = f"notebooks/{entry.name}"
         if entry.is_symlink() or not entry.is_dir():
@@ -416,11 +422,9 @@ def check(root, only=None, published=None, changed=None, same_repository=False):
         checked += 1
         problems += _check_contents(entry, where) + meta_problems
         if _regular(entry / "meta.yml") and not meta_problems:
-            problems += _check_meta(meta, entry.name, f"{where}/meta.yml", rules, published)
+            problems += _check_meta(meta, entry.name, f"{where}/meta.yml", rules, published,
+                                    changed is None or entry.name in touched)
         problems += _check_notebook(entry / "notebook.ipynb", f"{where}/notebook.ipynb")
-    # A folder on main that the pull request does not touch is missing only because main
-    # gained it after the merge commit was made.
-    touched = {path.split("/")[1] for path in changed or () if path.startswith("notebooks/")}
     for name in sorted(published or ()) if not same_repository else ():
         if (only in (None, name) and not os.path.lexists(notebooks / name)
                 and (changed is None or name in touched)):
@@ -464,8 +468,8 @@ def main(argv=None):
                         "they must have published, updated and discussion, other folders must "
                         "not, and none may be deleted")
     parser.add_argument("--changed", metavar="FILE", help="a file of the paths a pull request "
-                        "changes, as git diff --name-only -z lists them; it may not change "
-                        "notebooks/ together with anything else")
+                        "changes, as git diff --name-only --no-renames -z lists them; it may "
+                        "not change notebooks/ together with anything else")
     parser.add_argument("--same-repository", action="store_true", help="the pull request comes "
                         "from a branch of this repository, where only maintainers can push: it "
                         "may delete folders on main")
