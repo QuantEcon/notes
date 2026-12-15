@@ -208,6 +208,12 @@ def test_impossible_date_fails(root, date):
     ]
 
 
+def test_impossible_legacy_date_fails(root):
+    add(root, meta=VALID.replace("2018-03-14", "2018-02-30"))
+    message = "legacy.date: '2018-02-30' is not a 'date'"
+    assert check(root) == ([Problem("schema", f"notebooks/{SLUG}/meta.yml", message)], 1)
+
+
 @pytest.mark.parametrize("field, value", [("discussion", "42.0"), ("ai_level", "1.0")])
 def test_whole_number_float_for_an_integer_fails(root, field, value):
     add(root, meta=edit(VALID, rf"^{field}:.*$", f"{field}: {value}"))
@@ -274,7 +280,7 @@ def test_invalid_spdx_licence_fails(root, licence):
 
 
 def test_not_stated_without_legacy_id_fails(root):
-    meta = re.sub(r"^legacy:.*\n.*\n", "", NEW, flags=re.M)
+    meta = re.sub(r"^legacy:.*\n(?:  .*\n)*", "", NEW, flags=re.M)
     add(root, meta=edit(meta, r"^license:.*$", "license: not-stated"))
     assert rules(root) == {"schema"}
 
