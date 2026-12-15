@@ -662,14 +662,14 @@ def _child():
     except ImportError:
         resource = None
     # No core file if it dies; CPU time in case the parent dies first; then memory. Each is
-    # set on its own, within any lower hard limit already set, so one that fails cannot stop
-    # the others.
+    # set on its own, never above a limit already in force, so one that fails cannot stop the
+    # others.
     for name, value in (("RLIMIT_CORE", 0), ("RLIMIT_CPU", seconds), ("RLIMIT_AS", memory)):
         try:
             kind = getattr(resource, name)
-            hard = resource.getrlimit(kind)[1]
-            if hard != resource.RLIM_INFINITY:
-                value = min(value, hard)
+            soft = resource.getrlimit(kind)[0]  # never above the hard limit
+            if soft != resource.RLIM_INFINITY:
+                value = min(value, soft)
             resource.setrlimit(kind, (value, value))
         except (AttributeError, ValueError, OSError):
             pass
