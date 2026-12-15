@@ -440,6 +440,30 @@ def test_front_matter_is_rejected(text, rejected):
             sanitise(nb)
 
 
+@pytest.mark.parametrize(("text", "rejected"), [
+    (f"An example:\n\n```yaml\n---\n{YAML}---\n```\n\nMore", False),
+    (f"~~~ {{.yaml}}\n---\n{YAML}...\n~~~", False),
+    ("  ````yaml\n  ---\n  url: x\n  ---\n  ````\n", False),
+    (f"```\n---\n{YAML}---\n```", True),  # no language: it could close a fence left open
+    (f"```yaml\n---\n{YAML}---\n", True),  # not closed
+    (f"```yaml\n````\n---\n{YAML}---\n```", True),  # closed before the YAML
+    (f"> ```yaml\n> ---\n> {YAML}", True),
+    (f"```yaml\n-->\n---\n{YAML}---\n```", True),  # where a comment left open ends
+    (f"-->---\n{YAML}---\n", True),
+])
+def test_front_matter_in_a_fenced_example(text, rejected):
+    """In a markdown cell, front matter in a fenced code block that names its language is an
+    example, which Quarto shows as code even after a fence or comment left open in an earlier
+    cell. Elsewhere, and in raw cells and outputs, it is rejected, with how to fix it."""
+    for cell in notebook(text)["cells"]:
+        nb = {"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+        if rejected or cell["cell_type"] != "markdown":
+            with pytest.raises(Rejected, match="front matter.*add a blank line after the ---"):
+                sanitise(nb)
+        else:
+            sanitise(nb)
+
+
 TOKENS = ["<", ">", "</", "<!--", "-->", "--!>", "<?", "<!", "script", "img", "a", "b", "td",
           "svg", "x$", " ", "\t", "\n", "=", '"', "'", "/", "on", "onerror=alert(1)",
           "src=x", "href=", "style=", "javascript:", "jav&#x61;script:", "&#9;", "&#x3c;",

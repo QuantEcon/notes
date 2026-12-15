@@ -176,6 +176,9 @@ QUOTE = re.compile(r"[ \t>]*")  # spaces and block quote marks before a line
 # The first line of a YAML mapping: "?" (an explicit key), "{", a key and a colon, or only a
 # tag or anchor, whose node follows. "- " starts a list instead.
 MAPPING = re.compile(r"""(?!-(?:\s|$))(?:[?{]|(?:[!&]\S*\s*)+$|.*?(?::(?:\s|$)|["']:))""")
+# For _examples: a line that starts with a fence, and an opening fence that names a language.
+FENCE_LINE = re.compile(r"[ \t]*(?:`{3}|~{3})")
+OPENING = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*[^\s`][^`]*")
 
 
 class Rejected(Exception):
@@ -425,28 +428,52 @@ def _clean_text(kind, text, where, names=frozenset()):
     raise Rejected(f"{where}: still changing after {MAX_PASSES} passes of the sanitiser")
 
 
-def _front_matter(text):
+def _front_matter(text, examples=False):
     """Whether text holds front matter, a YAML block that Pandoc or Quarto reads as page
     options (a script URL, files to include, ...): a line "---", then a line that is not
     blank, where the first line that is not blank or a YAML comment starts a YAML mapping.
     A BOM, HTML comments (Quarto removes them first) and quote marks (Pandoc reads a block
     in a quote) are ignored. No closing line is needed: Quarto joins the cells, so it can be
     in another one. A "---" rule has a blank line after it and a setext heading's underline
-    has prose after it, so neither is front matter."""
-    text, pieces, done = text.replace("\ufeff", ""), [], 0
+    has prose after it, so neither is front matter. If examples, as in a markdown cell, a
+    block in a fenced code block that _examples finds is not. A comment left open in an
+    earlier cell ends at the first "-->", so the text after it is checked too."""
+    text = text.replace("\ufeff", "")
+    return any(_yaml_block(part, examples) for part in (text, text.partition("-->")[2]))
+
+
+def _yaml_block(text, examples):
+    pieces, done = [], 0
     while (start := text.find("<!--", done)) >= 0 and (end := text.find("-->", start + 4)) >= 0:
         pieces.append(text[done:start])  # without the comment, as Quarto removes it
         done = end + 3
-    text = "".join(pieces) + text[done:]
-    lines = [line[QUOTE.match(line).end():] for line in re.split(r"\r\n?|\n", text)]
+    lines = re.split(r"\r\n?|\n", "".join(pieces) + text[done:])
+    skip = _examples(lines) if examples else set()
+    lines = [line[QUOTE.match(line).end():] for line in lines]
     for number, line in enumerate(lines[:-1]):
-        if line.strip() == "---" and lines[number + 1].strip(" \t"):
+        if number not in skip and line.strip() == "---" and lines[number + 1].strip(" \t"):
             following = number + 1  # to the first line that is not blank or a comment
             while following < len(lines) and lines[following].strip()[:1] in ("", "#"):
                 following += 1
             if following < len(lines) and MAPPING.match(lines[following]):
                 return True
     return False
+
+
+def _examples(lines):
+    """The numbers of the lines in fenced code blocks that Quarto reads as code whatever the
+    cells before leave open: the opening fence names a language (```yaml), so that it cannot
+    close a fence left open, and the next line that starts with ``` or ~~~ is its closing one."""
+    found, opening = set(), None  # the number of the opening line and its fence
+    for number, line in enumerate(lines):
+        if not FENCE_LINE.match(line):
+            continue
+        if opening and re.fullmatch(f" {{0,3}}{opening[1][0]}{{{len(opening[1])},}}[ \t]*", line):
+            found.update(range(opening[0] + 1, number))
+            opening = None
+        else:
+            opening = (number, fence[1]) if (fence := OPENING.fullmatch(line)) else None
+    return found
 
 
 def _describe(before, after):
@@ -491,10 +518,12 @@ def _base64(value):
     return True
 
 
-def _reject_front_matter(where, *texts):
+def _reject_front_matter(where, *texts, examples=False):
     """Reject the notebook if any of texts, as submitted or as sanitised, has front matter."""
-    if any(_front_matter(text) for text in texts):
-        raise Rejected(f"{where}: front matter, a YAML block that renderers read as options")
+    if any(_front_matter(text, examples) for text in texts):
+        raise Rejected(f"{where}: front matter, a YAML block that renderers read as options; "
+                       "add a blank line after the ---, use *** for a horizontal rule, or put "
+                       "an example in a fenced code block that names its language (```yaml)")
 
 
 def _sanitise_bundle(bundle, cell, output, changes):
@@ -578,7 +607,7 @@ def _sanitise_cell(cell, index, changes):
         if (new := _clean_text(kind, source, f"cell {index}", names)) != source:
             changes.append(Change(index, None, "source", f"sanitised: {_describe(source, new)}"))
             source = new
-        _reject_front_matter(f"cell {index}", submitted, source)
+        _reject_front_matter(f"cell {index}", submitted, source, examples=kind == "markdown")
     cell["source"] = _lines(cell["source"], source, partial(Change, index, None, "source"), changes)
     return cell
 
