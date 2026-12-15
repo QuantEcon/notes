@@ -623,7 +623,8 @@ def sanitise_file(path):
 
 def sanitise_bounded(path, time_limit=TIME_LIMIT, memory_limit=MEMORY_LIMIT):
     """sanitise_file(path), run in a child process with time_limit seconds of wall-clock time
-    and memory_limit bytes of address space (Linux). A notebook over either limit, or whose
+    and memory_limit bytes of address space (on Linux; elsewhere only the time limit applies, as
+    the memory limit cannot always be set). A notebook over either limit, or whose
     child dies, is rejected as too complex to check. Code that sanitises a submitted notebook,
     notes-sanitise and the ingestion step alike, calls this, not sanitise or sanitise_file,
     so that no notebook can stall it. The result comes back as JSON."""
@@ -641,11 +642,14 @@ def sanitise_bounded(path, time_limit=TIME_LIMIT, memory_limit=MEMORY_LIMIT):
 
 def _child():
     """The child process of sanitise_bounded: sys.argv holds the path and the memory limit."""
-    import resource  # Unix only
-
     limit = int(sys.argv[2])
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core file if it dies
+    try:  # Linux, as in the workflow. Elsewhere only the time limit applies.
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core file if it dies
+    except (ImportError, ValueError, OSError):
+        pass
     clean, problems = sanitise_file(Path(sys.argv[1]))
     print(json.dumps([clean, [[each.rule, each.path, each.message] for each in problems]]))
 
