@@ -155,6 +155,12 @@ INVALID = [
     (("legacy", "id"), "5c3f", "id"),
     (("legacy", "id"), 123, "id"),
     (("legacy", "url"), "https://notes.quantecon.org/submission/5c3f", "url"),
+    (("legacy",), {"date": "2018-03-14"}, "id"),
+    (("legacy", "date"), "2018-3-14", "date"),
+    (("legacy", "date"), "14/03/2018", "date"),
+    (("legacy", "date"), "2018-03-14T09:00:00", "date"),
+    (("legacy", "date"), 20180314, "date"),
+    (("legacy", "submitted"), "2018-03-14", "submitted"),  # unknown, beside date
     (("licence",), "MIT", "licence"),
     (("email",), "a.author@example.org", "email"),
     # A newline: Python's re lets $ match before a final one.
@@ -162,6 +168,7 @@ INVALID = [
     (("source", "ref"), "3f2c9e10a4b5c6d7e8f90123456789abcdef0123\n", "ref"),
     (("legacy", "id"), "5c3f8a2e9b1d4c6f7a0e3b21\n", "id"),
     (("published",), "2027-02-01\n", "published"),
+    (("legacy", "date"), "2018-03-14\n", "date"),
     (("topics",), ["labour\n"], "topics"),
     (("source", "path"), "search/\nmccall.ipynb", "path"),
     (("authors", 0, "github"), "aauthor\n", "github"),
@@ -276,6 +283,14 @@ def test_not_stated_is_rejected_without_a_legacy_id(validator, example):
 
 def test_not_stated_is_accepted_with_a_legacy_id(validator, example):
     example["license"] = "not-stated"
+    assert_valid(validator, example)
+
+
+# Legacy: id, and optionally the original date; published stays the date on Notes.
+
+
+def test_legacy_date_is_optional(validator, example):
+    del example["legacy"]["date"]
     assert_valid(validator, example)
 
 

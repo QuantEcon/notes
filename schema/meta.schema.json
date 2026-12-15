@@ -85,7 +85,7 @@
       ]
     },
     "published": {
-      "description": "The date of publication on Notes, YYYY-MM-DD. Written at publication, together with updated and discussion. The schema cannot require it after publication, because it cannot tell that a notebook is published; the validation script requires it for every folder on main.",
+      "description": "The date of publication on Notes, YYYY-MM-DD, also for a migrated notebook, whose original date is legacy.date. Written at publication, together with updated and discussion. The schema cannot require it after publication, because it cannot tell that a notebook is published; the validation script requires it for every folder on main.",
       "$ref": "#/$defs/date"
     },
     "updated": {
@@ -164,6 +164,10 @@
           "type": "string",
           "pattern": "^[0-9a-f]{24}$",
           "not": { "pattern": "\\n" }
+        },
+        "date": {
+          "description": "The date the notebook was submitted to the first site, YYYY-MM-DD, from the Bookshelf backup (design, section 8). Optional. published stays the date it went live on Notes.",
+          "$ref": "#/$defs/date"
         }
       }
     }
