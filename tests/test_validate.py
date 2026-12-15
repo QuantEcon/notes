@@ -69,8 +69,8 @@ def add(root, name=SLUG, meta=None, nb=None):
     return folder
 
 
-def rules(root, only=None, published=()):
-    problems, _ = check(root, only, frozenset(published))
+def rules(root, **options):
+    problems, _ = check(root, **options)
     return {problem.rule for problem in problems}
 
 
@@ -285,7 +285,7 @@ def test_not_stated_without_legacy_id_fails(root):
     assert rules(root) == {"schema"}
 
 
-# Published notebooks: published, updated and discussion are required
+# Folders on main: published, updated and discussion are required there and refused elsewhere
 
 
 def test_published_notebook_without_publication_fields_fails(root):
@@ -294,6 +294,74 @@ def test_published_notebook_without_publication_fields_fails(root):
     assert [(problem.rule, problem.message.split(":")[0]) for problem in problems] == [
         ("published", "published"), ("published", "updated"), ("published", "discussion"),
     ]  # fmt: skip
+
+
+def test_publication_fields_before_publication_fail(root):
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))  # on main
+    add(root, meta=VALID)
+    problems, _ = check(root, published={"job-search"})
+    assert [(problem.rule, problem.message.split(":")[0]) for problem in problems] == [
+        ("unpublished", "published"), ("unpublished", "updated"), ("unpublished", "discussion"),
+    ]  # fmt: skip
+
+
+def test_publication_fields_are_not_checked_without_the_folders_on_main(root):
+    add(root, meta=VALID)
+    add(root, "job-search")
+    assert check(root) == ([], 2)
+
+
+# Renaming or deleting a folder on main: only from a branch of this repository
+
+TAKEDOWN = "notebooks/job-search: on main, and renamed or deleted here"
+
+
+@pytest.mark.parametrize("same_repository, expected", [(False, {"removed"}), (True, set())],
+                         ids=["fork", "same-repository"])
+@pytest.mark.parametrize("on_main", [{SLUG, "job-search"}, {"job-search"}],
+                         ids=["deleted", "renamed"])  # renamed to a new folder, SLUG
+def test_folder_on_main_removed(root, same_repository, expected, on_main):
+    add(root, meta=VALID if SLUG in on_main else NEW)
+    assert rules(root, published=on_main, same_repository=same_repository) == expected
+
+
+@pytest.mark.parametrize("option, code", [([], 1), (["--same-repository"], 0)])
+def test_command_reads_same_repository(root, capsys, tmp_path, option, code):
+    (tmp_path / "published").write_bytes(b"notebooks/job-search\0")
+    options = ["--published", str(tmp_path / "published"), *option]
+    assert main([str(root / "notebooks"), *options]) == code
+    assert (TAKEDOWN in capsys.readouterr().out) == (code == 1)
+
+
+# The guard: a pull request that changes notebooks/ changes nothing else
+
+NOTEBOOK = f"notebooks/{SLUG}/notebook.ipynb"
+OTHERS = ["src/notes_tools/validate.py", "schema/meta.schema.json", "topics.yml",
+          ".github/workflows/checks.yml", "pyproject.toml", "constraints.txt",
+          "tests/conftest.py", "conftest.py", "setup.py", "README.md"]  # fmt: skip
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_notebook_changed_with_anything_else_fails(root, other):
+    add(root)
+    problems, _ = check(root, changed=[NOTEBOOK, f"notebooks/{SLUG}/meta.yml", other])
+    assert [(problem.rule, problem.path) for problem in problems] == [("guard", "notebooks")]
+    assert problems[0].message.endswith(f"own pull request: {other}")
+
+
+@pytest.mark.parametrize("changed", [
+    [NOTEBOOK, "notebooks/job-search/meta.yml"],  # notebooks only
+    OTHERS,  # no notebook
+    ["notebooks-old/a.ipynb", "src/notes_tools/validate.py"],  # notebooks-old is not notebooks
+])  # fmt: skip
+def test_notebooks_alone_or_no_notebook_passes(root, changed):
+    assert rules(root, changed=changed) == set()
+
+
+def test_command_reads_changed_paths(root, capsys, tmp_path):
+    (tmp_path / "changed").write_bytes(f"{NOTEBOOK}\0src/a b.py\0".encode("utf-8"))
+    assert main([str(root / "notebooks"), "--changed", str(tmp_path / "changed")]) == 1
+    assert capsys.readouterr().out.splitlines()[0].endswith("own pull request: src/a b.py")
 
 
 # Size: at most 10 MB, that is 10,000,000 bytes
