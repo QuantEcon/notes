@@ -520,6 +520,109 @@ def test_same_notebook_in_two_folders_fails(root):
     ]
 
 
+def test_large_group_names_a_few_others_then_counts(root):
+    """Each problem names at most MAX_OTHERS other folders, so output does not grow as n squared."""
+    names = [f"copy-{i}" for i in range(6)]
+    for name in names:
+        add(root, name, meta=edit(NEW, r"^slug:.*$", "slug: copy-0"), nb=encode(notebook()))
+    problems, _ = check(root)
+    unique = [problem for problem in problems if problem.rule == "unique"]
+    duplicate = [problem for problem in problems if problem.rule == "duplicate"]
+    assert [problem.path for problem in unique] == [f"notebooks/{name}" for name in names]
+    assert unique[0].message.endswith(
+        "is also used by notebooks/copy-1, notebooks/copy-2, notebooks/copy-3 and 2 more"
+    )
+    assert unique[5].message.endswith(
+        "is also used by notebooks/copy-0, notebooks/copy-1, notebooks/copy-2 and 2 more"
+    )
+    assert len(duplicate) == 6
+    assert duplicate[0].message.endswith(
+        "as notebooks/copy-1/notebook.ipynb, notebooks/copy-2/notebook.ipynb, "
+        "notebooks/copy-3/notebook.ipynb and 2 more"
+    )
+
+
+def test_group_of_four_names_all_three_others(root):
+    for i in range(4):
+        add(root, f"copy-{i}", nb=encode(notebook()))
+    problems, _ = check(root)
+    assert problems[0].message.endswith(
+        "as notebooks/copy-1/notebook.ipynb, notebooks/copy-2/notebook.ipynb, "
+        "notebooks/copy-3/notebook.ipynb"
+    )
+
+
+def test_oversized_notebook_is_not_hashed(root, monkeypatch):
+    """A file over the limit fails on its size without being read, even to compare hashes."""
+    import notes_tools.validate as validate
+
+    add(root, "job-search", nb=b" " * (validate.MAX_NOTEBOOK_BYTES + 1))
+    add(root, "job-search-2", nb=b" " * (validate.MAX_NOTEBOOK_BYTES + 1))
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("an oversized notebook was read")
+
+    monkeypatch.setattr(validate.hashlib, "file_digest", refuse)
+    monkeypatch.setattr(validate.Path, "read_bytes", refuse)
+    (root / "notebooks" / "job-search" / "meta.yml").unlink()  # so that no meta.yml is read
+    (root / "notebooks" / "job-search-2" / "meta.yml").unlink()
+    problems, _ = check(root)
+    assert [(problem.rule, problem.path) for problem in problems if problem.rule == "size"] == [
+        ("size", "notebooks/job-search/notebook.ipynb"),
+        ("size", "notebooks/job-search-2/notebook.ipynb"),
+    ]
+    assert not [problem for problem in problems if problem.rule == "duplicate"]
+
+
+@pytest.mark.parametrize("file", ["notebook.ipynb", "meta.yml"])
+def test_unreadable_file_is_a_problem_and_checking_continues(root, monkeypatch, file):
+    """A file that cannot be opened is reported, and the folders after it are still checked."""
+    import notes_tools.validate as validate
+
+    add(root, "job-search")
+    add(root, "job-search-2", meta=MISSING)
+    target = root / "notebooks" / "job-search" / file
+    read_bytes, open_ = validate.Path.read_bytes, validate.Path.open
+
+    def deny(real):
+        def wrapper(self, *args, **kwargs):
+            if self == target:
+                raise PermissionError(13, "Permission denied")
+            return real(self, *args, **kwargs)
+        return wrapper
+
+    monkeypatch.setattr(validate.Path, "read_bytes", deny(read_bytes))
+    monkeypatch.setattr(validate.Path, "open", deny(open_))
+    problems, checked = check(root)
+    assert checked == 2
+    found = [(problem.rule, problem.path, problem.message) for problem in problems]
+    assert ("read", f"notebooks/job-search/{file}", "could not be read: Permission denied") in found
+    assert ("folder", "notebooks/job-search-2/meta.yml", "missing") in found
+
+
+def test_command_reports_an_unreadable_notebook_without_a_traceback(root, monkeypatch, capsys):
+    import notes_tools.validate as validate
+
+    add(root, "job-search")
+    target = root / "notebooks" / "job-search" / "notebook.ipynb"
+    read_bytes, open_ = validate.Path.read_bytes, validate.Path.open
+
+    def deny(real):
+        def wrapper(self, *args, **kwargs):
+            if self == target:
+                raise PermissionError(13, "Permission denied")
+            return real(self, *args, **kwargs)
+        return wrapper
+
+    monkeypatch.setattr(validate.Path, "read_bytes", deny(read_bytes))
+    monkeypatch.setattr(validate.Path, "open", deny(open_))
+    assert main([str(root / "notebooks")]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "notebooks/job-search/notebook.ipynb: could not be read: Permission denied",
+        "1 problem(s) found.",
+    ]
+
+
 def test_same_notebook_saved_differently_passes(root):
     add(root, "job-search", nb=encode(notebook()))
     add(root, "job-search-2", nb=encode(notebook(), indent=1))
