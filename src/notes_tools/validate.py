@@ -42,6 +42,7 @@ MAX_META_DEPTH = 5  # nested mappings and lists; the schema needs 3
 MAX_META_ITEMS = 100  # in a list or mapping, so that uniqueItems stays quick
 PUBLICATION_FIELDS = ("published", "updated", "discussion")
 MAX_PROBLEMS = 10  # printed for each file
+MAX_OTHERS = 3  # folders named in a "unique" or "duplicate" problem, before "and N more"
 SCALARS = (bool, int, float)  # the types YAML 1.2 gives a bare value other than null
 DATE = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # What comparing tags misses: 0123, octal in YAML 1.1, and y, n, yes, no, on and off in any
@@ -121,7 +122,7 @@ def load_meta(text):
 
 @dataclass(frozen=True)
 class Problem:
-    rule: str  # such as folder, schema, license, format or duplicate
+    rule: str  # such as folder, read, schema, license, format or duplicate
     path: str  # relative to the repository, such as notebooks/<slug>/meta.yml
     message: str  # starts with the field, if there is one
 
@@ -134,6 +135,11 @@ class Problem:
 
 def _regular(path):
     return path.is_file() and not path.is_symlink()
+
+
+def _unreadable(where, error):
+    """The problem for a file that exists and cannot be read, such as one without permission."""
+    return Problem("read", where, f"could not be read: {error.strerror or type(error).__name__}")
 
 
 def _short(text, limit=300):
@@ -183,11 +189,16 @@ def _load_meta_file(path, where):
     """Return (meta, problems); meta is None when the file cannot be loaded."""
     if not _regular(path):
         return None, []
-    if (size := path.stat().st_size) > MAX_META_BYTES:
+    try:
+        size = path.stat().st_size
+        data = b"" if size > MAX_META_BYTES else path.read_bytes()
+    except OSError as error:
+        return None, [_unreadable(where, error)]
+    if size > MAX_META_BYTES:
         message = f"{size:,} bytes; the limit is {MAX_META_BYTES:,} bytes"
         return None, [Problem("size", where, message)]
     try:
-        meta = load_meta(path.read_bytes().decode("utf-8"))
+        meta = load_meta(data.decode("utf-8"))
     except UnicodeDecodeError as error:
         message = f"not UTF-8 text: {error.reason} at byte {error.start}"
     except yaml.MarkedYAMLError as error:
@@ -304,18 +315,43 @@ def _check_format(data, where):
 def _check_notebook(path, where):
     if not _regular(path):
         return []
-    size = path.stat().st_size
+    try:
+        size = path.stat().st_size
+        data = b"" if size > MAX_NOTEBOOK_BYTES else path.read_bytes()
+    except OSError as error:
+        return [_unreadable(where, error)]
     if size > MAX_NOTEBOOK_BYTES:
         message = f"{size:,} bytes; the limit is {MAX_NOTEBOOK_BYTES:,} bytes (10 MB)"
         return [Problem("size", where, message)]
-    return _check_format(path.read_bytes(), where)
+    return _check_format(data, where)
 
 
 def _digest(path):
+    """The SHA-256 of a notebook, or None for one that is not compared with the others.
+
+    A file over the size limit is not read: it fails on its size. A file that cannot be
+    read is reported by _check_notebook when its folder is checked.
+    """
     if not _regular(path):
         return None
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+    try:
+        if path.stat().st_size > MAX_NOTEBOOK_BYTES:
+            return None
+        with path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def _others(names, name, form):
+    """The other folders in a sorted group, at most MAX_OTHERS of them, then how many more.
+
+    A group of n folders gives n problems. Naming every other folder in each would take
+    space that grows with n squared.
+    """
+    shown = [form.format(other) for other in names if other != name][:MAX_OTHERS]
+    more = len(names) - 1 - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more else "")
 
 
 def _check_across(seen, only):
@@ -327,16 +363,18 @@ def _check_across(seen, only):
             owners[slug.casefold()].add(name)
         if digest:
             hashes[digest].add(name)
-    for key, names in sorted(owners.items()):
-        for name in sorted(names) if len(names) > 1 else ():
+    for key, group in sorted(owners.items()):
+        names = sorted(group) if len(group) > 1 else ()
+        for name in names:
             if only in (None, name):
-                others = ", ".join(f"notebooks/{other}" for other in sorted(names - {name}))
+                others = _others(names, name, "notebooks/{}")
                 message = f"the slug {key!r}, ignoring case, is also used by {others}"
                 problems.append(Problem("unique", f"notebooks/{name}", message))
-    for digest, names in sorted(hashes.items()):
-        for name in sorted(names) if len(names) > 1 else ():
+    for digest, group in sorted(hashes.items()):
+        names = sorted(group) if len(group) > 1 else ()
+        for name in names:
             if only in (None, name):
-                others = ", ".join(f"notebooks/{n}/notebook.ipynb" for n in sorted(names - {name}))
+                others = _others(names, name, "notebooks/{}/notebook.ipynb")
                 message = f"the same file (SHA-256 {digest[:12]}…) as {others}"
                 problems.append(Problem("duplicate", f"notebooks/{name}/notebook.ipynb", message))
     return problems
