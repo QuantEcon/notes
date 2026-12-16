@@ -63,3 +63,17 @@ jobs:
             fi
           fi
           notes-validate notebooks "${options[@]}"
+      - name: Check that no notebook needs sanitising
+        # The ingestion sanitiser (design, section 7): it fails if it would change or reject
+        # a notebook. On a pull request, only the notebook folders that it changes; on main,
+        # every one.
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ ! -d notebooks ]; then
+            echo "No notebooks/: nothing to check."
+          elif [ "$EVENT" = pull_request ]; then
+            notes-sanitise notebooks --changed "$RUNNER_TEMP/changed"
+          else
+            notes-sanitise notebooks
+          fi

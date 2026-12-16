@@ -14,15 +14,19 @@ requires-python = ">=3.13"
 dependencies = [
     "jsonschema>=4.18",
     "nbformat>=5.10",
+    "nh3>=0.3.8,<0.4",  # the HTML sanitiser (ammonia); the sanitiser relies on its output
     "packaging>=26.3",  # packaging.licenses and its SPDX list; 26.3 fixed WITH checks
     "pyyaml>=6",
 ]
 
 [project.scripts]
+notes-sanitise = "notes_tools.sanitise:main"
 notes-validate = "notes_tools.validate:main"
 
 [dependency-groups]
 test = [
+    "html5lib>=1.1",  # with nbconvert, for the test that renders the sanitised notebooks
+    "nbconvert>=7",
     "pytest>=8",
 ]
 
