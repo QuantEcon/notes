@@ -1,0 +1,29 @@
+# The metadata example from section 4.2 of the design (QuantEcon/project-notes,
+# docs/design.md, as QuantEcon/project-notes#55 leaves it), copied unchanged except for
+# two placeholders, which are given concrete values: source.ref (3f2c9e1... in the
+# design) and legacy.id (5c3f...).
+slug: mccall-search-model          # immutable
+title: Job search with the McCall model
+authors:
+  - name: A. Author
+    github: aauthor                 # optional
+    orcid: 0000-0000-0000-0000      # optional
+summary: One or two sentences.
+level: undergraduate               # school | undergraduate | graduate | research
+topics: [labour, computational]
+language: python                   # python | julia | r | other
+license: CC-BY-4.0 AND MIT         # SPDX expression; `not-stated` only with a legacy id
+published: 2027-02-01              # the date it went live on Notes
+updated: 2027-02-01
+ai_level: 1                        # AI disclosure, as in the Community Library
+ai_used_for: editing
+discussion: 42                     # number of the thread; written at publication
+pick: false                        # editor's pick
+status: active                     # active | archived (no longer runs)
+source:                            # linked notebooks only
+  repo: aauthor/macro-notebooks
+  path: search/mccall.ipynb
+  ref: 3f2c9e10a4b5c6d7e8f90123456789abcdef0123  # full commit hash
+legacy:                            # migrated notebooks only
+  id: 5c3f8a2e9b1d4c6f7a0e3b21     # old submission id, for redirects
+  date: 2018-03-14                 # optional; original submission date

@@ -1,0 +1,55 @@
+# The fixed topic list. A notebook's `topics` in meta.yml are slugs from this list.
+#
+# Seeded from the old site's taxonomy: the `topics` list in
+# client/src/components/submit/Submit.jsx of QuantEcon/Bookshelf at commit
+# 2fb135e9eb8f246d32a20eb8dfe768262d60fa3a. The search bar
+# (client/src/components/searchbar/Searchbar.jsx) holds the same list plus "All".
+#
+# `name` is the old site's label, unchanged, so that legacy notebooks keep their
+# topics. `slug` drops "Economics" where a topic word remains and follows the
+# design's spelling (labour, organisation).
+topics:
+  - slug: agricultural
+    name: Agricultural Economics
+  - slug: business
+    name: Business Economics
+  - slug: computational
+    name: Computational Economics
+  - slug: econometrics
+    name: Econometrics
+  - slug: development
+    name: Economic Development
+  - slug: history
+    name: Economic History
+  - slug: education
+    name: Economics of Education
+  - slug: law
+    name: Economics of Law
+  - slug: environmental
+    name: Environmental Economics
+  - slug: financial
+    name: Financial Economics
+  - slug: game-theory
+    name: Game Theory
+  - slug: general-and-teaching
+    name: General Economics and Teaching
+  - slug: health
+    name: Health Economics
+  - slug: industrial-organisation
+    name: Industrial Organization
+  - slug: international
+    name: International Economics
+  - slug: labour
+    name: Labor Economics
+  - slug: macroeconomics
+    name: Macroeconomics
+  - slug: quantitative-methods
+    name: Mathematical/Quantitative Methods
+  - slug: microeconomics
+    name: Microeconomics
+  - slug: monetary
+    name: Monetary Economics
+  - slug: public
+    name: Public Economics
+  - slug: other
+    name: Other

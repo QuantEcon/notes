@@ -1,0 +1,13 @@
+# The repository is not an installable package; this file holds tool settings
+# and the test dependencies. Install them with `python -m pip install --group test`
+# (pip 25.1 or later).
+
+[dependency-groups]
+test = [
+    "jsonschema>=4.18",
+    "pytest>=8",
+    "pyyaml>=6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
