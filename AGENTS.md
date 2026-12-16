@@ -17,11 +17,13 @@ changing the schema or the layout.
 - `tests/`: the pytest tests.
 - `.github/workflows/checks.yml`: runs the tests and `notes-validate` on every pull
   request and on main, with no secrets.
+- `constraints.txt`: the exact version of every runtime and test dependency, which the
+  workflow installs. The README says how to update it.
 
 ## Tests and checks
 
 ```sh
-python -m pip install -e . --group test   # pip 25.1 or later
+python -m pip install -e . --group test -c constraints.txt   # pip 25.1 or later
 python -m pytest
 notes-validate notebooks                  # or one folder: notes-validate notebooks/<slug>
 ```
@@ -29,7 +31,16 @@ notes-validate notebooks                  # or one folder: notes-validate notebo
 `notes-validate` prints one line per problem and exits non-zero if there is any. With
 `--published FILE`, the folders listed in FILE (`notebooks/<slug>`, one per line or as
 `git ls-tree -z --name-only` writes them) must also have `published`, `updated` and
-`discussion`. The workflow lists every folder on `main`: for a push, in the commit pushed.
+`discussion`, and other folders must not. A listed folder that is missing has been deleted
+or renamed, which fails unless `--same-repository` is given: a fork can do neither, and a
+branch of this repository can delete a published folder. Its rename fails if the folder
+keeps its publication fields; one that strips them looks like a deletion and a new folder,
+and is left to the maintainer who reviews it. With `--changed FILE` (as
+`git diff -z --name-only --no-renames` writes it), a change to `notebooks/` together with
+anything else fails, and only folders whose paths are listed are checked for deletion and
+for publication fields before publication. The workflow lists every folder on `main` (for
+a push, in the commit pushed) and, for a pull request, the paths it changes, and passes
+`--same-repository` when it comes from a branch of this repository.
 
 ## Rules
 
@@ -49,4 +60,6 @@ notes-validate notebooks                  # or one folder: notes-validate notebo
   design. The schema rejects unknown fields so that no personal data slips into
   `meta.yml`.
 - **Never commit build products, caches or counts.**
+- **A pull request that changes `notebooks/` changes nothing else,** so that a notebook
+  and a change to the checks are reviewed apart. The checks fail it otherwise.
 - **Every pull request carries an `Assisted-by:` line** (QEP-5).

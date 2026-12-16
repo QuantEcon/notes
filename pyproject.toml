@@ -1,6 +1,6 @@
 # The checks in src/notes_tools, their dependencies, the test dependencies and tool
-# settings. Install them with `python -m pip install -e . --group test`
-# (pip 25.1 or later).
+# settings. Install them with `python -m pip install -e . --group test -c constraints.txt`
+# (pip 25.1 or later); constraints.txt holds the exact versions.
 
 [build-system]
 requires = ["setuptools>=77"]
