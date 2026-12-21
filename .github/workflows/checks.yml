@@ -1,0 +1,45 @@
+# Runs the tests and checks every notebook folder. It holds no secrets and needs no
+# write access: submitted content is only read (design, section 7).
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash  # with -o pipefail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"  # the oldest that requires-python allows
+      - name: Install
+        run: python -m pip install -e . --group test
+      - name: Test
+        run: python -m pytest
+      - name: List published notebooks
+        # Every folder on main is published: for a push, those of the commit pushed; for a
+        # pull request, those on main now. The repository is public, so the fetch needs no
+        # credentials.
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          ref=HEAD
+          if [ "$EVENT" = pull_request ]; then
+            git fetch --no-tags --depth=1 origin main
+            ref=FETCH_HEAD
+          fi
+          git ls-tree -z -d --name-only "$ref" notebooks/ > "$RUNNER_TEMP/published"
+      - name: Check notebooks
+        run: notes-validate notebooks --published "$RUNNER_TEMP/published"
