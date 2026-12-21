@@ -29,7 +29,7 @@ import nbformat
 import pytest
 
 import notes_tools
-from notes_tools.sanitise import (TOO_COMPLEX, Rejected, dumps, main, sanitise, sanitise_bounded,
+from notes_tools.sanitise import (LONGEST, TOO_COMPLEX, Rejected, dumps, main, sanitise, sanitise_bounded,
                                   sanitise_file)
 from notes_tools.validate import Problem, load_notebook
 
@@ -401,6 +401,9 @@ def test_style_element_is_removed_and_table_style_kept():
      "<https://example.org/watch?v=a> and "),  # "/onclick=" would be an attribute
     ("<img src=x onerror=alert(1)>", '<img src="x">'),
     ("[a](javascript:alert(1)) and <script>", "[a](#javascript:alert(1)) and "),
+    # A long relative file name is not a scheme cut short.
+    (f"[data]({'a' * 100}.csv) [b]({'a' * 99}.csv) [c](<{'a-b.' * 60}csv>)\n\n"
+     f"[r]: {'a' * 300}.csv", None),
     # Plain links to attachments that the cell keeps stay; other attachment links do not.
     ('![a](attachment:a.png "t") <img src="attachment:a.png">\n\n[r]: attachment:a.png', None),
     ("![b](<attachment:my file.png>) ![c](attachment:a.png'x') <img src=attachment:b.png>",
@@ -732,3 +735,27 @@ def test_runs_as_a_module():
         [sys.executable, "-m", "notes_tools.sanitise", str(TESTS / "hostile" / "form.ipynb")],
         capture_output=True, text=True, check=False)
     assert result.returncode == 1 and "<form>" in result.stdout
+
+
+@pytest.mark.parametrize("padding", [95, 100, 150, 1990, 1995, 2000, 2500])
+@pytest.mark.parametrize("pad", ["\t", "\n", "&#9;", "&Tab;", "\\\n"])
+@pytest.mark.parametrize("form", ["[a]({})", "[a](<{}>)", "[r]: {}"])
+def test_scheme_after_long_padding_is_neutralised(padding, pad, form):
+    """A scheme that starts after, or straddles, the first 100 characters of a target, or the
+    LONGEST that are read, behind characters that a browser drops from a URL."""
+    target = pad * padding + "javascript:alert(1)"
+    nb = {"cells": [{"cell_type": "markdown", "id": "a", "metadata": {},
+                     "source": [form.format(target)]}],
+          "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    clean, changes = sanitise(nb)
+    assert changes and scan(clean) == []
+    result = "".join(clean["cells"][0]["source"])  # the target with a "#" put before it
+    assert len(result) == len(form.format(target)) + 1 and result.replace("#", "").replace(
+        "&9;", "&#9;") == form.format(target)
+
+
+def test_scheme_chars_alone_up_to_the_longest_target_read_are_neutralised():
+    text = f"[a]({'a' * LONGEST}:alert(1))"
+    nb = {"cells": [{"cell_type": "markdown", "id": "a", "metadata": {}, "source": [text]}],
+          "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    assert "".join(sanitise(nb)[0]["cells"][0]["source"]).startswith("[a](#a")

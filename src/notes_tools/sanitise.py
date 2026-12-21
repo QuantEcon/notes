@@ -141,7 +141,8 @@ AUTOLINK = re.compile(r"<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[\w.!#$%&'*+/=
                       r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)>", re.A)  # CommonMark 0.31, 6.5
 # Where a link or image target starts: after "](" or "]:", spaces and an optional "<". Only
 # a target with ":", "&" or "\" in its first 100 characters can name a scheme, or one that
-# is cut short there while it might still be naming one. Some renderers (Python-Markdown)
+# has only characters of a scheme, or ones a browser drops, there and so might still be
+# naming one further on: that target is read on, up to LONGEST. Some renderers (Python-Markdown)
 # end a target only at ")" or ">", Pandoc strips Unicode spaces from it, and browsers remove
 # tabs and newlines from URLs.
 TARGET = re.compile(r"""\][(:]\s*+(?:<(?=[^<>:&\\]{0,99}[:&\\]|[\s\0-\x20A-Za-z0-9+.-]{100})
@@ -150,9 +151,10 @@ TARGET = re.compile(r"""\][(:]\s*+(?:<(?=[^<>:&\\]{0,99}[:&\\]|[\s\0-\x20A-Za-z0
 # before the name, which _browser_url removes, too.
 ATTACHMENT_SRC = re.compile(r'<img(?: [^\s"\'>/=]+="[^"]*")*? src="'
                             r'(?=(?:[\s\0-\x20\\]|&nbsp;)*(?i:attachment):)')
-TARGET_TEXT = {"": re.compile(r"[^ <>]{0,100}"),  # up to a space
-               "<": re.compile(r"[^<>]{0,100}"),  # in <...>, up to the ">"
-               '"': re.compile(r'[^"]{0,100}')}  # an img src
+LONGEST = 2000  # characters of a target that are read: one still unsettled there is unsafe
+TARGET_TEXT = {"": re.compile(r"[^ <>]{0,%d}" % LONGEST),  # up to a space
+               "<": re.compile(r"[^<>]{0,%d}" % LONGEST),  # in <...>, up to the ">"
+               '"': re.compile(r'[^"]{0,%d}' % LONGEST)}  # an img src
 # A plain attachment link: a name in characters that nbconvert looks up as written (mistune
 # escapes others), and what may follow it in each form of target, ending it there.
 ATTACHMENT_LINK = re.compile(r"attachment:([A-Za-z0-9._~-]+)")
@@ -238,15 +240,18 @@ def _clean_tag(name, tag):
 
 @lru_cache(maxsize=1024)
 def _unsafe_target(raw, names, form="", after=""):
-    """Whether a link target or img src is not allowed. raw is its first 100 characters as
-    written, after the character after them, and form the "<" or '"' before it, if any. Its
+    """Whether a link target or img src is not allowed. raw is its first LONGEST characters
+    as written, after the character after them, and form the "<" or '"' before it, if any. Its
     scheme may not be allowed, or it may be an attachment link that is not plainly one to a
     name in names: "attachment:", the name in ATTACHMENT_LINK, and the end of the target.
-    A character reference that 100 characters cut short is left out."""
-    url = re.sub(r"&[#\w]*$", "", raw) if len(raw) == 100 else raw
+    A target cut short at LONGEST with nothing yet but the characters of a scheme is not
+    allowed, since it might name one; a long file name, which ends sooner, is. A character
+    reference cut short there is left out."""
+    cut = len(raw) == LONGEST
+    url = re.sub(r"&[#\w]*$", "", raw) if cut else raw
     url = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", html.unescape(url) if "&" in url else url)
     url = _browser_url(url)
-    if len(raw) == 100 and re.fullmatch("[A-Za-z0-9+.-]*", url) or not _safe_url(url, True):
+    if cut and re.fullmatch("[A-Za-z0-9+.-]*", url) or not _safe_url(url, True):
         return True
     if url[:11].lower() != "attachment:":
         return False
