@@ -72,8 +72,8 @@ def add(root, name=SLUG, meta=None, nb=None):
     return folder
 
 
-def rules(root, only=None, published=()):
-    problems, _ = check(root, only, frozenset(published))
+def rules(root, **options):
+    problems, _ = check(root, **options)
     return {problem.rule for problem in problems}
 
 
@@ -293,7 +293,7 @@ def test_not_stated_without_legacy_id_fails(root):
     assert rules(root) == {"schema"}
 
 
-# Published notebooks: published, updated and discussion are required
+# Folders on main: published, updated and discussion are required there and refused elsewhere
 
 
 def test_published_notebook_without_publication_fields_fails(root):
@@ -302,6 +302,101 @@ def test_published_notebook_without_publication_fields_fails(root):
     assert [(problem.rule, problem.message.split(":")[0]) for problem in problems] == [
         ("published", "published"), ("published", "updated"), ("published", "discussion"),
     ]  # fmt: skip
+
+
+def test_publication_fields_before_publication_fail(root):
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))  # on main
+    add(root, meta=VALID)
+    problems, _ = check(root, published={"job-search"})
+    assert [(problem.rule, problem.message.split(":")[0]) for problem in problems] == [
+        ("unpublished", "published"), ("unpublished", "updated"), ("unpublished", "discussion"),
+    ]  # fmt: skip
+
+
+def test_publication_fields_are_not_checked_without_the_folders_on_main(root):
+    add(root, meta=VALID)
+    add(root, "job-search")
+    assert check(root) == ([], 2)
+
+
+# Deleting a folder on main: only from a branch of this repository. A slug never changes, so
+# renaming one fails on its publication fields, from anywhere.
+
+TAKEDOWN = "notebooks/job-search: on main, and deleted or renamed here"
+JOB_SEARCH = ["notebooks/job-search/meta.yml", "notebooks/job-search/notebook.ipynb"]
+SAME = pytest.mark.parametrize("same_repository", [False, True], ids=["fork", "same-repository"])
+
+
+@SAME
+def test_deleting_a_folder_on_main(root, same_repository):
+    add(root, meta=VALID)
+    found = rules(root, published={SLUG, "job-search"}, changed=JOB_SEARCH,
+                  same_repository=same_repository)
+    assert found == (set() if same_repository else {"removed"})
+
+
+@SAME
+def test_renaming_a_folder_on_main_fails(root, same_repository):
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))  # was SLUG
+    changed = [f"notebooks/{SLUG}/meta.yml", f"notebooks/{SLUG}/notebook.ipynb", *JOB_SEARCH]
+    problems, _ = check(root, published={SLUG}, changed=changed, same_repository=same_repository)
+    removed = [] if same_repository else ["removed"]
+    assert [problem.rule for problem in problems] == ["unpublished"] * 3 + removed
+
+
+def test_folder_taken_down_after_the_merge_commit_is_not_unpublished(root):
+    """A re-run after a takedown on main: the older merge commit still has the folder."""
+    add(root, meta=VALID)
+    add(root, "job-search", meta=edit(VALID, r"^slug:.*$", "slug: job-search"))
+    add(root, "new-folder")  # the pull request's own
+    changed = ["notebooks/new-folder/meta.yml", "notebooks/new-folder/notebook.ipynb"]
+    assert check(root, published={SLUG}, changed=changed) == ([], 3)
+    assert rules(root, published={SLUG}) == {"unpublished"}  # without --changed, as before
+
+
+def test_folder_main_gained_after_the_merge_commit_is_not_deleted(root):
+    """A re-run after main gains notebooks/other: the merge commit checked is older."""
+    add(root, "job-search")
+    assert check(root, published={"other"}, changed=JOB_SEARCH) == ([], 1)
+
+
+@pytest.mark.parametrize("option, code", [([], 1), (["--same-repository"], 0)])
+def test_command_reads_same_repository(root, capsys, tmp_path, option, code):
+    (tmp_path / "published").write_bytes(b"notebooks/job-search\0")
+    options = ["--published", str(tmp_path / "published"), *option]
+    assert main([str(root / "notebooks"), *options]) == code
+    assert (TAKEDOWN in capsys.readouterr().out) == (code == 1)
+
+
+# The guard: a pull request that changes notebooks/ changes nothing else
+
+NOTEBOOK = f"notebooks/{SLUG}/notebook.ipynb"
+OTHERS = ["src/notes_tools/validate.py", "schema/meta.schema.json", "topics.yml",
+          ".github/workflows/checks.yml", "pyproject.toml", "constraints.txt",
+          "tests/conftest.py", "conftest.py", "setup.py", "README.md"]  # fmt: skip
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_notebook_changed_with_anything_else_fails(root, other):
+    add(root)
+    problems, _ = check(root, changed=[NOTEBOOK, f"notebooks/{SLUG}/meta.yml", other])
+    assert [(problem.rule, problem.path) for problem in problems] == [("guard", "notebooks")]
+    assert problems[0].message.endswith(f"own pull request: {other}")
+
+
+@pytest.mark.parametrize("changed", [
+    [NOTEBOOK, "notebooks/job-search/meta.yml"],  # notebooks only
+    OTHERS,  # no notebook
+    ["notebooks-old/a.ipynb", "src/notes_tools/validate.py"],  # notebooks-old is not notebooks
+])  # fmt: skip
+def test_notebooks_alone_or_no_notebook_passes(root, changed):
+    assert rules(root, changed=changed) == set()
+
+
+def test_command_reads_changed_paths(root, capsys, tmp_path):
+    (tmp_path / "changed").write_bytes(f"{NOTEBOOK}\0src/a b.py\0".encode("utf-8"))
+    assert main([str(root / "notebooks"), "--changed", str(tmp_path / "changed")]) == 1
+    assert capsys.readouterr().out.splitlines()[0].endswith("own pull request: src/a b.py")
 
 
 # Size: at most 10 MB, that is 10,000,000 bytes
